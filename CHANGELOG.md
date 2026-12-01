@@ -6,6 +6,7 @@
 - **通知工具补齐必填字段**：标题/正文都为空时面板只返回错误，`protorig_notify` 以前会缺 `shown`/`via`/`durationSec`/`vibrated`，同样会被判成非法输出；现在任何分支都返回完整结构。
 - **烧录失败说清原因**：不再一律 `stage=error` 加"没进下载模式 / 端口错"两条猜测。现在 `stage` 保留失败阶段，`failureKind` 区分 `tool-crash`（烧录工具/脚本自己崩了）、`no-rom-port`（等不到下载口）、`verify-failed`（校验失败），并保留最后几行原始 `logTail`；Windows 与 macOS 后端同一套归因。
 - **断开时不再显示上次的电量**：`protorig_state` 在 USB/BLE 都不在线时把 `battery`/`bright`/`fps` 留空并标 `stale`，设备编号保留但显示为 `(上次)`，不会再出现"disconnected 却报 92% 电量"。
+- **npm 包**：`dsh-protorig-panel@0.4.22` 已发布到[公网 npm](https://www.npmjs.com/package/dsh-protorig-panel)，可用 `npm i -g dsh-protorig-panel@0.4.22` 安装；DSH desktop profile 已升级到 0.4.22 并实机验证（`protorig_conn status` 不再报 invalid output）。
 - 手表固件仍为 1.6.0，本版只更新插件（0.4.22）。
 
 ## 2026-11-22 · 插件 0.4.21
