@@ -33,7 +33,7 @@ import { fileURLToPath } from 'node:url';
 import { SerialPort } from 'serialport';
 import { flashUnsupportedReason, isWatchPort, osKind } from './platform.mjs';
 import {
-  DATA_DIR, acquireLock, displayBinPath, releaseLock, resolveBinPath, sha256File,
+  DATA_DIR, acquireLock, classifyFlashFailure, displayBinPath, releaseLock, resolveBinPath, sha256File,
 } from './flash.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -266,6 +266,7 @@ export class MacFlashService {
       sha8: job.sha8,
       seconds: job.seconds,
       needsPowerCycle: job.needsPowerCycle,
+      failureKind: job.failureKind ?? '',
       error: job.error,
       logTail: job.logTail.slice(-8).join('\n'),
     };
@@ -375,6 +376,7 @@ export class MacFlashService {
       startedAt: Date.now(),
       needsPowerCycle: false,
       error: null,
+      failureKind: '',
       logTail: [],
       attempts: 0,
       child: null,
@@ -564,7 +566,10 @@ export class MacFlashService {
       this.#log(job, ' Toggle SW2 ON -> OFF -> ON (USB unplug does NOT power-cycle a battery board).');
       return true;
     }
-    job.error = job.error || `BLFlashCommand 退出码 ${rc}（板子未进下载模式 / 端口不对 / 波特率不匹配）`;
+    /* 不在这里猜"板子没进下载模式 / 端口不对 / 波特率不匹配"：BLFlashCommand 崩溃时
+     * 退出码一样是 1/2，真因在它自己的输出里（2026-12-01 Windows 侧的 PermissionError
+     * 就是这么被两条猜测盖住的）。交给 #run 的 classifyFlashFailure 统一归因。 */
+    job.exitCode = rc;
     return false;
   }
 
@@ -574,15 +579,25 @@ export class MacFlashService {
       if (!ok && job.retry && !/取消/.test(job.error ?? '')) {
         this.logger?.warn?.(`烧录失败（${job.error}），2 s 后自动重试一次`);
         job.error = null;
+        job.failureKind = '';
         job.stage = 'wait-rom';
         await sleep(2000);
         ok = await this.#attempt(job, ++job.attempts);
       }
       if (!ok) {
         job.ok = false;
-        job.stage = 'error';
-        job.error = job.error || '烧录失败';
-        this.logger?.warn?.(`烧录失败：${job.error}`);
+        /* 与 Windows 后端同一套归因（classifyFlashFailure）：失败阶段保留在 stage 里，
+         * 不再一律改成 error，也不再用"端口不对"之类的猜测代替真因。 */
+        const failure = classifyFlashFailure({
+          lines: job.logTail,
+          exitCode: job.exitCode ?? null,
+          error: job.error ?? '',
+          stage: job.stage,
+        });
+        job.failureKind = failure.kind;
+        job.stage = failure.stage;
+        job.error = failure.message;
+        this.logger?.warn?.(`烧录失败（${failure.kind} @${failure.stage}）：${failure.message}`);
         this.panel?.resumeAfterFlash?.();
       } else {
         job.ok = true;

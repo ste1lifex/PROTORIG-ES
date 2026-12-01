@@ -215,6 +215,76 @@ export function errorOfLine(line) {
   return null;
 }
 
+/* ------------------------------------------------------------ 失败归因 */
+/*
+ * 2026-12-01 真机：BLFlashCommand 在 SDK 的 log 目录上抛 PermissionError（WinError 5），
+ * flash.ps1 只打 `FLASH FAILED (exit=2)` + 两条"没进下载模式 / 端口错"的通用猜测，
+ * 插件又把任何失败的 stage 一律改成 error —— 真因被那两条猜测盖住了。
+ *
+ * 这里只按"原始输出的最后若干行 + 退出码"归因（Windows/macOS 共用，导出给单测）：
+ *   tool-crash    烧录工具/脚本自己崩了（非 0 退出，且没走到下载口，或输出里有崩溃特征）
+ *   no-rom-port   等不到 ROM 下载口（板子没进下载模式 / 端口被占）
+ *   verify-failed 已经写进去，但校验失败
+ *   unknown       其它（保留原始 logTail，不再编造"端口错"之类的猜测）
+ */
+const CRASH_SIGNATURE = /Traceback|PermissionError|WinError 5|Access is denied|Unhandled exception|System\.IO\.|无法启动|不是内部或外部命令|command not found|ENOENT|EACCES/i;
+
+/** 从原始文本里找退出码（flash.ps1 打 `FLASH FAILED (exit=N)`）。 */
+export function exitCodeOfText(text) {
+  const match = String(text ?? '').match(/(?:exit=|退出码\s*)(\d+)/i);
+  return match ? Number(match[1]) : null;
+}
+
+/**
+ * 烧录失败归因（导出给单测；flash-mac.mjs 复用同一份，保证两端同构）。
+ * @returns {{kind: string, stage: string, message: string}}
+ */
+export function classifyFlashFailure({ lines = [], exitCode = null, error = '', stage = '' } = {}) {
+  const text = [...(Array.isArray(lines) ? lines : []), error]
+    .filter((line) => line && String(line).trim())
+    .map(String)
+    .join('\n');
+  const raw = String(error ?? '').trim();
+  const sawRomPort = /romport:|\[2\/3\].*Flashing/i.test(text);
+  const exit = Number.isInteger(exitCode) ? exitCode : exitCodeOfText(text);
+
+  /* 取消/超时/进程起不来：保持原本文案，别被归因覆盖成"板子/端口"问题。 */
+  if (/调用方取消|超时|cancel|无法启动烧录/.test(raw)) {
+    return { kind: 'unknown', stage: 'error', message: raw || '烧录失败（已取消）' };
+  }
+  if (/No new port appeared|No ROM download port/i.test(text) && !sawRomPort) {
+    return {
+      kind: 'no-rom-port',
+      stage: 'wait-rom',
+      message: `没找到 ROM 下载口${raw ? `：${raw}` : ''}（确认板子已进下载模式、只插了这一块，或用 romPort 指定端口）`,
+    };
+  }
+  if (/(?:verify|校验|crc|sha256|hash)[^\n]{0,40}?(?:fail|mismatch|不一致|错误)|(?:fail|mismatch)[^\n]{0,40}?(?:verify|校验|crc)/i.test(text)) {
+    return {
+      kind: 'verify-failed',
+      stage: 'verify',
+      message: `写入完成但校验失败${raw ? `：${raw}` : ''}（bin 与固件工程不匹配，或闪存没写完整）`,
+    };
+  }
+  if (exit !== null && exit !== 0) {
+    if (!sawRomPort || CRASH_SIGNATURE.test(text)) {
+      return {
+        kind: 'tool-crash',
+        stage: sawRomPort ? 'flash' : 'error',
+        message: sawRomPort
+          ? `烧录工具在写入阶段崩溃（exit=${exit}），不是"没进下载模式/端口错"；真实原因看 logTail 最后几行`
+          : `烧录工具没走到下载口就退出（exit=${exit}），不是板子/端口问题；真实原因看 logTail 最后几行`,
+      };
+    }
+    return {
+      kind: 'unknown',
+      stage: 'flash',
+      message: raw || `烧录失败（exit=${exit}）：原因见 logTail 最后几行`,
+    };
+  }
+  return { kind: 'unknown', stage: stage || 'error', message: raw || '烧录失败' };
+}
+
 export function sha256File(file) {
   return new Promise((resolve, reject) => {
     const hash = crypto.createHash('sha256');
@@ -376,6 +446,7 @@ export class FlashService {
       seconds: job.seconds,
       needsPowerCycle: job.needsPowerCycle,
       romPort: job.romPort ?? '',
+      failureKind: job.failureKind ?? '',
       error: job.error,
       logTail: job.logTail.slice(-8).join('\n'),
     };
@@ -435,6 +506,7 @@ export class FlashService {
       startedAt: Date.now(),
       needsPowerCycle: false,
       error: null,
+      failureKind: '',
       logTail: [],
       attempts: 0,
       child: null,
@@ -645,6 +717,7 @@ export class FlashService {
         // 失败一次自动重试：此时板子多半已在 ROM 模式，重试用纯 -Bin 让脚本自己找 ROM 口
         this.logger.warn(`烧录失败（${job.error}），2 s 后自动重试一次`);
         job.error = null;
+        job.failureKind = '';
         job.stage = 'wait-rom';
         // 恢复模式（romPort）保持原端口；应用模式重试则让脚本自己找 ROM 口
         if (!job.romPort) this.appPort = null;
@@ -653,9 +726,17 @@ export class FlashService {
       }
       if (!ok) {
         job.ok = false;
-        job.stage = 'error';
-        job.error = job.error || '烧录失败';
-        this.logger.warn(`烧录失败：${job.error}`);
+        /* 别再把失败阶段统一改成 error：阶段（wait-rom / flash / verify）本身就是线索。
+         * 真因按原始输出归因，见 classifyFlashFailure 的注释（2026-12-01 PermissionError）。 */
+        const failure = classifyFlashFailure({
+          lines: job.logTail,
+          error: job.error ?? '',
+          stage: job.stage,
+        });
+        job.failureKind = failure.kind;
+        job.stage = failure.stage;
+        job.error = failure.message;
+        this.logger.warn(`烧录失败（${failure.kind} @${failure.stage}）：${failure.message}`);
         this.panel.resumeAfterFlash();
       } else {
         job.ok = true;

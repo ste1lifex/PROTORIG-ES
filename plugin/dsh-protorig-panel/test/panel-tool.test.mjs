@@ -7,7 +7,7 @@
 import './_env.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { panelTool, connTool } from '../src/tools.mjs';
+import { panelTool, connTool, registerTools } from '../src/tools.mjs';
 
 const DECLARED = [
   'ok', 'action', 'supported', 'valid', 'crc', 'width', 'height', 'y', 'size',
@@ -114,4 +114,211 @@ test('protorig_conn：手表不在线时 resume 要如实报错，不能假装�
   const out = await tool.execute({ action: 'resume' });
   assert.equal(out.ok, false);
   assert.match(out.error, /没找到手表/);
+});
+
+
+/* ---------------------------------------------------------------- 输出契约 */
+/*
+ * 2026-12-01 真机：`protorig_conn` 的 snapshot() 一直返回 bleActive，output schema 却是
+ * additionalProperties:false 且没声明它 —— 宿主把 pause/resume/status 全判成
+ * "invalid output"（动作其实已经生效）。下面这组用例把「返回值必须落在声明的 schema 里」
+ * 变成每个工具都要过的闸门，避免再出现同类问题。
+ */
+
+const silent = { info() {}, warn() {}, error() {}, debug() {} };
+
+function fullPanel(overrides = {}) {
+  return {
+    faceId: 3,
+    faceSwitch: async () => ({ ok: true }),
+    faceStatus: async () => ({ supported: true, valid: true, crc: 'DEADBEEF' }),
+    faceInstallView: () => ({ running: false }),
+    panelStatus: async () => ({ supported: true, valid: true, crc: 'CAFE', len: 112384, width: 480, height: 232, y: 248 }),
+    panelClear: async () => ({ ok: true }),
+    panelInstallAndWait: async () => ({ ok: true, view: { ok: true } }),
+    pauseForScript: async () => ({ seconds: 120 }),
+    reconnectNow: async () => ({ opened: true }),
+    stateForApi: () => ({
+      connected: true, port: 'COM8', pcMode: false, passthrough: false,
+      battery: 92, bright: 200, page: 0, fps: 2, ble: false, bleActive: false,
+      device: { id: 'B2083D' },
+    }),
+    showNotification: async () => ({ ok: true, shown: true, via: 'usb', durationSec: 5, vibrated: true, note: '', error: null }),
+    vibrate: async () => ({ ok: true, ms: 180, times: 1, via: 'usb', error: null }),
+    screenshot: async () => ({ ok: true, path: '/tmp/x.png', width: 480, height: 480, notice: false, pcMode: true, error: null }),
+    ...overrides,
+  };
+}
+
+function stubFlash(view = {}) {
+  return { runAndWait: async () => view };
+}
+
+/** 抓一个工具执行后的输出，按它自己的 output.schema 校验（只覆盖本插件用到的 JSON Schema 子集）。 */
+function assertOutputSchema(tool, value, label = tool.name) {
+  const schema = tool.output?.schema;
+  assert.ok(schema, `${label} 没有 output.schema`);
+  assert.equal(schema.type, 'object');
+  for (const key of Object.keys(value)) {
+    assert.ok(
+      Object.hasOwn(schema.properties ?? {}, key),
+      `${label}：返回值多出未声明字段 "${key}"（additionalProperties:false 会被宿主判成 invalid output）`,
+    );
+  }
+  for (const key of schema.required ?? []) {
+    assert.ok(Object.hasOwn(value, key), `${label}：缺少 required 字段 "${key}"，同样会被判成 invalid output`);
+  }
+  for (const [key, prop] of Object.entries(schema.properties ?? {})) {
+    if (!Object.hasOwn(value, key)) continue;
+    const actual = value[key];
+    if (prop.type === 'boolean') assert.equal(typeof actual, 'boolean', `${label}.${key} 必须是 boolean`);
+    if (prop.type === 'string') assert.equal(typeof actual, 'string', `${label}.${key} 必须是 string`);
+    if (prop.type === 'number') assert.equal(typeof actual, 'number', `${label}.${key} 必须是 number`);
+    if (prop.type === 'object') assert.equal(typeof actual, 'object', `${label}.${key} 必须是 object`);
+  }
+}
+
+function registerAll(panel, flash) {
+  const tools = [];
+  const ctx = {
+    inject: (names, apply) => apply({
+      tools: {
+        register(tool) {
+          tools.push(tool);
+          return () => {};
+        },
+      },
+    }),
+  };
+  registerTools(ctx, { panel, flash, logger: silent });
+  assert.equal(tools.length, 8, '八个 agent 工具都要注册');
+  return tools;
+}
+
+test('所有工具的输出都落在各自 output.schema 里（A 类 bug 的通用闸门）', async () => {
+  const panel = fullPanel();
+  const tools = registerAll(panel, stubFlash({
+    ok: false, stage: 'flash', failureKind: 'tool-crash', seconds: 1.2, bin: '/tmp/x.bin',
+    sha8: 'DEADBEEF', size: 1024, needsPowerCycle: false, romPort: '', error: '工具崩溃', logTail: 'Traceback',
+  }));
+  const args = {
+    protorig_flash: { bin: '/tmp/x.bin', confirm: true },
+    protorig_face: { action: 'status' },
+    protorig_panel: { action: 'status' },
+    protorig_conn: { action: 'status' },
+    protorig_state: {},
+    protorig_notify: {},
+    protorig_vibrate: {},
+    protorig_screenshot: {},
+  };
+  for (const tool of tools) {
+    assert.ok(args[tool.name], `没有为 ${tool.name} 准备参数`);
+    const out = await tool.execute(args[tool.name]);
+    assertOutputSchema(tool, out);
+  }
+});
+
+test('protorig_flash：未确认的拒绝分支也必须满足 schema（required 里有 failureKind）', async () => {
+  const tool = registerAll(fullPanel(), stubFlash()).find((item) => item.name === 'protorig_flash');
+  const out = await tool.execute({ bin: '/tmp/x.bin' });
+  assert.equal(out.stage, 'refused');
+  assertOutputSchema(tool, out);
+});
+
+test('protorig_conn schema 必须声明 bleActive（2026-12-01 invalid output 回归）', async () => {
+  const tool = connTool({ panel: fullPanel() });
+  assert.equal(
+    tool.output.schema.properties.bleActive?.type,
+    'boolean',
+    'snapshot() 返回 bleActive，schema 没声明会让 pause/resume/status 全部 invalid output',
+  );
+  for (const action of ['status', 'pause', 'resume']) {
+    const out = await tool.execute({ action });
+    assert.equal(typeof out.bleActive, 'boolean', `${action} 必须带 bleActive`);
+    assertOutputSchema(tool, out);
+  }
+});
+
+test('protorig_state：断开时缓存值不能冒充实时（stale + 留空 + device 标上次）', async () => {
+  const offline = fullPanel({
+    stateForApi: () => ({
+      connected: false, port: 'COM8', pcMode: 0, passthrough: 0,
+      battery: 92, bright: 200, fps: 2, ble: false, bleActive: false,
+      device: { id: 'B2083D' },
+    }),
+  });
+  const tool = registerAll(offline, stubFlash()).find((item) => item.name === 'protorig_state');
+  const out = await tool.execute({});
+  assert.equal(out.stale, true, '断开必须标 stale');
+  assert.equal(out.battery, -1, '上次会话的 92% 不能当当前电量');
+  assert.equal(out.bright, -1);
+  assert.equal(out.deviceId, 'B2083D', 'admin_id 是设备身份，可以保留');
+  const rendered = tool.output.render({}, out).map((block) => block.text).join('');
+  assert.doesNotMatch(rendered, /92%/, '不能把缓存电量渲染成当前值');
+  assert.match(rendered, /battery=—/);
+  assert.match(rendered, /device=B2083D\(上次\)/);
+
+  /* 在线时仍是实时值 */
+  const online = registerAll(fullPanel(), stubFlash()).find((item) => item.name === 'protorig_state');
+  const live = await online.execute({});
+  assert.equal(live.stale, false);
+  assert.equal(live.battery, 92);
+});
+
+test('protorig_state：只有 BLE 活着时算在线（battery 走 BLE 事件）', async () => {
+  const panel = fullPanel({
+    stateForApi: () => ({
+      connected: false, port: '', pcMode: 0, passthrough: 0,
+      battery: 81, bright: 120, fps: 2, ble: true, bleActive: true,
+      device: { id: 'B2083D' },
+    }),
+  });
+  const tool = registerAll(panel, stubFlash()).find((item) => item.name === 'protorig_state');
+  const out = await tool.execute({});
+  assert.equal(out.stale, false);
+  assert.equal(out.battery, 81);
+});
+
+test('protorig_notify：panel 走短返回分支时也要补齐 required 字段', async () => {
+  const panel = fullPanel({ showNotification: async () => ({ ok: false, error: '标题/正文不能都为空' }) });
+  const tool = registerAll(panel, stubFlash()).find((item) => item.name === 'protorig_notify');
+  const out = await tool.execute({});
+  for (const key of ['ok', 'shown', 'via', 'durationSec', 'vibrated', 'error']) {
+    assert.ok(Object.hasOwn(out, key), `短返回必须补上 required 字段 ${key}`);
+  }
+  assert.equal(out.shown, false);
+  assertOutputSchema(tool, out);
+});
+
+test('protorig_flash 渲染：过滤两条通用猜测，保留原始 logTail，并给出 failureKind', async () => {
+  const flash = stubFlash({
+    ok: false,
+    stage: 'flash',
+    failureKind: 'tool-crash',
+    seconds: 3,
+    bin: '/tmp/protorig.bin',
+    sha8: 'DEADBEEF',
+    size: 1024,
+    needsPowerCycle: false,
+    romPort: '',
+    error: '烧录工具在写入阶段崩溃（exit=2）',
+    logTail: [
+      'romport: COM5',
+      '[2/3] Flashing to COM5 ...',
+      'Traceback (most recent call last):',
+      "PermissionError: [WinError 5] Access is denied: 'log'",
+      'FLASH FAILED (exit=2)',
+      'Common causes:',
+      '  - board is not in download mode: use -AppPort COM8, or hold SW3 + tap SW1',
+      "  - wrong port: -Port COMx (download mode shows as 'Bouffalo CDC DEMO')",
+    ].join('\n'),
+  });
+  const tool = registerAll(fullPanel(), flash).find((item) => item.name === 'protorig_flash');
+  const out = await tool.execute({ bin: '/tmp/protorig.bin', confirm: true });
+  assert.equal(out.failureKind, 'tool-crash');
+  const rendered = tool.output.render({ bin: '/tmp/protorig.bin' }, out).map((block) => block.text).join('');
+  assert.match(rendered, /kind=tool-crash/);
+  assert.match(rendered, /PermissionError/);
+  assert.doesNotMatch(rendered, /board is not in download mode/, '归因已明确时不能再把通用猜测摆出来');
+  assert.equal(out.logTail.includes('board is not in download mode'), true, '原始 logTail 字段必须保留');
 });

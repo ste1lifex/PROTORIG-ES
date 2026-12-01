@@ -326,7 +326,10 @@ test('烧录失败：BLFlashCommand 打不开口 → 恢复面板链路、错误
     await service.job.finished;
     const view = service.view();
     assert.equal(view.ok, false);
-    assert.equal(view.stage, 'error');
+    /* 0.4.22：失败阶段保留在写入阶段（以前一律 error）；具体端口错误原样保留，
+     * 不硬套"没进下载模式/端口错"的猜测类别。 */
+    assert.equal(view.stage, 'flash');
+    assert.equal(view.failureKind, 'unknown');
     assert.match(view.error, /could not open port/);
     assert.equal(resumed, 1, '失败后恢复面板链路');
   } finally {

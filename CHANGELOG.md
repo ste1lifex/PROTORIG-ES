@@ -1,5 +1,13 @@
 # 更新日志
 
+## 2026-12-01 · 插件 0.4.22
+
+- **修 `protorig_conn` 报 invalid output**：`pause`/`resume`/`status` 的返回值里一直带着 `bleActive`，但工具输出 schema 没声明它，宿主会把整次调用判成非法——其实动作已经生效（`pause` 确实让出了串口）。补上字段后三个动作都能正常返回。
+- **通知工具补齐必填字段**：标题/正文都为空时面板只返回错误，`protorig_notify` 以前会缺 `shown`/`via`/`durationSec`/`vibrated`，同样会被判成非法输出；现在任何分支都返回完整结构。
+- **烧录失败说清原因**：不再一律 `stage=error` 加"没进下载模式 / 端口错"两条猜测。现在 `stage` 保留失败阶段，`failureKind` 区分 `tool-crash`（烧录工具/脚本自己崩了）、`no-rom-port`（等不到下载口）、`verify-failed`（校验失败），并保留最后几行原始 `logTail`；Windows 与 macOS 后端同一套归因。
+- **断开时不再显示上次的电量**：`protorig_state` 在 USB/BLE 都不在线时把 `battery`/`bright`/`fps` 留空并标 `stale`，设备编号保留但显示为 `(上次)`，不会再出现"disconnected 却报 92% 电量"。
+- 手表固件仍为 1.6.0，本版只更新插件（0.4.22）。
+
 ## 2026-11-22 · 插件 0.4.21
 
 - **修手表连不上的真因**：`checkRuntime()` 曾把等待蓝牙就绪的 8 s 超时也当永久失败，置 `disabled=true` 后没有任何代码清掉，扫描/重试/探测都被挡在门口，只能重载插件恢复。现在超时只当次失败，不缓存、不禁用。

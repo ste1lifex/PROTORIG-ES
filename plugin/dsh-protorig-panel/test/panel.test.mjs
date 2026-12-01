@@ -1118,7 +1118,9 @@ test('烧录：成功路径 → 保持 flashHold 等断电；失败路径 → �
   assert.equal(failJob.ok, true, '任务启动成功');
   await failService.job.finished;
   assert.equal(failService.view().ok, false);
-  assert.equal(failService.view().stage, 'error');
+  /* 0.4.22：失败阶段保留（等下载口失败 = wait-rom），并给出归因，不再一律 error */
+  assert.equal(failService.view().stage, 'wait-rom');
+  assert.equal(failService.view().failureKind, 'no-rom-port');
   assert.equal(failPanel.resumed, 1, '失败后恢复面板链路');
   fs.rmSync(dir, { recursive: true, force: true });
 });

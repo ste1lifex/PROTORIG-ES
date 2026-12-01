@@ -29,6 +29,10 @@ function flashTool({ flash }) {
     properties: {
       ok: { type: 'boolean' },
       stage: { type: 'string' },
+      /* 失败归因（flash.mjs 的 classifyFlashFailure）：tool-crash / no-rom-port /
+       * verify-failed / unknown。以前失败只有 stage=error，模型只能看到脚本末尾
+       * 两条"没进下载模式 / 端口错"的通用猜测（2026-12-01 烧录器 PermissionError 那次）。 */
+      failureKind: { type: 'string' },
       seconds: { type: 'number' },
       bin: { type: 'string' },
       sha8: { type: 'string' },
@@ -38,7 +42,7 @@ function flashTool({ flash }) {
       error: { type: 'string' },
       logTail: { type: 'string' },
     },
-    required: ['ok', 'stage', 'seconds', 'bin', 'sha8', 'size', 'needsPowerCycle', 'romPort', 'error', 'logTail'],
+    required: ['ok', 'stage', 'failureKind', 'seconds', 'bin', 'sha8', 'size', 'needsPowerCycle', 'romPort', 'error', 'logTail'],
   };
   return {
     name: 'protorig_flash',
@@ -76,10 +80,19 @@ function flashTool({ flash }) {
             + '需要手动拨动开关重启：SW2 ON→OFF→ON（拔 USB 不会断开电池供电）。重启后插件会自动重连。',
           );
         }
-        const tail = String(value.logTail || '').split('\n').filter(Boolean).slice(-4).join('\n');
+        /* logTail 是原始输出（结构化字段里一字不改），但渲染时滤掉 flash.ps1 /
+         * BLFlashCommand 那两条"没进下载模式 / 端口错"的通用猜测：真因已经由
+         * failureKind 归因，再把猜测摆给模型只会把 PermissionError 这类真因盖住。
+         * 保留最后 6 行，足以看见崩溃栈/校验失败那一行。 */
+        const tail = String(value.logTail || '').split('\n')
+          .filter((line) => line.trim()
+            && !/Common causes:|board is not in download mode|wrong port: -Port/i.test(line))
+          .slice(-6)
+          .join('\n');
+        const kind = value.failureKind ? ` · kind=${value.failureKind}` : '';
         return asText(
-          `protorig_flash FAILED · stage=${value.stage} · ${name}\r\n`
-          + `${value.error || 'unknown error'}${tail ? `\r\n--- log tail ---\r\n${tail}` : ''}`,
+          `protorig_flash FAILED · stage=${value.stage}${kind} · ${name}\r\n`
+          + `${value.error || 'unknown error'}${tail ? `\r\n--- log tail (raw) ---\r\n${tail}` : ''}`,
         );
       },
     },
@@ -88,6 +101,7 @@ function flashTool({ flash }) {
         return {
           ok: false,
           stage: 'refused',
+          failureKind: '',
           seconds: 0,
           bin: String(args?.bin ?? ''),
           sha8: '',
@@ -106,6 +120,7 @@ function flashTool({ flash }) {
       return {
         ok: result.ok === true,
         stage: String(result.stage ?? 'error'),
+        failureKind: String(result.failureKind ?? ''),
         seconds: Number.isFinite(result.seconds) ? result.seconds : 0,
         bin: String(result.bin ?? ''),
         sha8: String(result.sha8 ?? ''),
@@ -329,8 +344,12 @@ export function stateTool({ panel }) {
       bleReason: { type: 'string' },
       flashHold: { type: 'boolean' },
       deviceId: { type: 'string' },
+      /* 断开时 battery/bright/page/fps 是上一次会话的缓存（panel-service 只在换表时才清），
+       * 以前会原样报成 92%，看起来像板子还在线（2026-12-01 真机）。
+       * true = 这条输出里的实时量已经不能当"当前值"用。 */
+      stale: { type: 'boolean' },
     },
-    required: ['ok', 'connected', 'port', 'pcMode', 'passthrough', 'battery', 'bright', 'page', 'fps', 'ble', 'bleDisabled', 'bleReason', 'flashHold', 'deviceId'],
+    required: ['ok', 'connected', 'port', 'pcMode', 'passthrough', 'battery', 'bright', 'page', 'fps', 'ble', 'bleDisabled', 'bleReason', 'flashHold', 'deviceId', 'stale'],
   };
   return {
     name: 'protorig_state',
@@ -339,13 +358,15 @@ export function stateTool({ panel }) {
     output: {
       schema: output,
       render(args, value) {
-        const battery = Number.isFinite(value.battery) ? `${value.battery}%` : '—';
-        const bright = Number.isFinite(value.bright) ? String(value.bright) : '—';
+        /* stale 时实时量一律显示 '—'：断开后这些是上次会话的缓存，写数字等于撒谎。 */
+        const battery = !value.stale && Number.isFinite(value.battery) ? `${value.battery}%` : '—';
+        const bright = !value.stale && Number.isFinite(value.bright) ? String(value.bright) : '—';
+        const fps = value.stale ? '—' : String(value.fps);
         return asText(
           `protorig_state: ${value.connected ? 'connected' : 'disconnected'}`
           + `${value.port ? ` ${value.port}` : ''} · pc=${value.pcMode ? 1 : 0} · passthrough=${value.passthrough ? 1 : 0}`
-          + ` · battery=${battery} · bright=${bright} · fps=${value.fps}`
-          + `${value.deviceId ? ` · device=${value.deviceId}` : ''}`
+          + ` · battery=${battery} · bright=${bright} · fps=${fps}`
+          + `${value.deviceId ? ` · device=${value.deviceId}${value.stale ? '(上次)' : ''}` : ''}`
           + `${value.ble ? ' · BLE' : ''}`
           + `${value.bleDisabled ? ` · BLE已停用(${value.bleReason || '未知原因'})` : ''}`
           + `${value.flashHold ? ' · flashHold' : ''}`,
@@ -354,21 +375,26 @@ export function stateTool({ panel }) {
     },
     async execute() {
       const state = panel.stateForApi();
+      /* 只认"当前有活链路"（USB 或 BLE）：panel-service 的 status.battery/bright/page
+       * 断线后不清（只在换表时清），fps 又是插件自己的渲染帧率；断开后都别当实时量。
+       * device（admin_id）是设备身份不是实时量，保留但由 render 标 (上次)。 */
+      const live = state.connected === true || state.ble === true;
       return {
         ok: true,
         connected: !!state.connected,
         port: String(state.port ?? ''),
         pcMode: !!state.pcMode,
         passthrough: !!state.passthrough,
-        battery: Number.isFinite(state.battery) ? state.battery : -1,
-        bright: Number.isFinite(state.bright) ? state.bright : -1,
-        page: Number.isFinite(state.page) ? state.page : -1,
-        fps: Number.isFinite(state.fps) ? state.fps : 0,
+        battery: live && Number.isFinite(state.battery) ? state.battery : -1,
+        bright: live && Number.isFinite(state.bright) ? state.bright : -1,
+        page: live && Number.isFinite(state.page) ? state.page : -1,
+        fps: live && Number.isFinite(state.fps) ? state.fps : 0,
         ble: !!state.ble,
         bleDisabled: state.bleDisabled === true,
         bleReason: String(state.bleReason ?? ''),
         flashHold: !!state.flashHold,
         deviceId: String(state.device?.id ?? ''),
+        stale: !live,
       };
     },
   };
@@ -413,7 +439,19 @@ function notifyTool({ panel }) {
     },
     async execute(args = {}) {
       const value = await panel.showNotification(args);
-      return { ...value, note: value.note ?? '', error: value.error ?? '' };
+      /* 不能直接 `...value`：标题/正文都为空时 panel 只回 { ok:false, error }，
+       * schema 里 required 的 shown/via/durationSec/vibrated 就缺了 —— 和 0.4.22 修的
+       * bleActive 是同一类错误（宿主判 invalid output，动作语义却没错）。
+       * 这里显式补默认值，保证任何分支都满足封闭 schema。 */
+      return {
+        ok: value?.ok === true,
+        shown: value?.shown === true,
+        via: String(value?.via ?? ''),
+        durationSec: Number.isFinite(value?.durationSec) ? value.durationSec : 0,
+        vibrated: value?.vibrated === true,
+        note: String(value?.note ?? ''),
+        error: String(value?.error ?? ''),
+      };
     },
   };
 }
@@ -667,6 +705,12 @@ export function connTool({ panel }) {
       paused: { type: 'boolean' },
       connected: { type: 'boolean' },
       ble: { type: 'boolean' },
+      /* snapshot() 一直返回它（resume 的成功判据用它），但 schema 漏了；
+       * additionalProperties:false 会让宿主把整次调用判成 "invalid output"，
+       * 而动作其实已经生效（2026-12-01 真机：pause 让出了串口却报错）。
+       * 保留它：BLE 正在扫描/启动也算"通道可用"，只看 ble 会把这种情况判成失败。
+       * 别删（历史 bug 见 CHANGELOG 插件 0.4.22）。 */
+      bleActive: { type: 'boolean' },
       port: { type: 'string' },
       device: { type: 'string' },
       seconds: { type: 'number' },
@@ -728,7 +772,7 @@ export function connTool({ panel }) {
     async execute(args) {
       const action = String(args?.action ?? 'status');
       if (!panel || typeof panel.stateForApi !== 'function') {
-        return { ok: false, action, error: '面板服务不可用（插件未正确加载）', paused: false, connected: false, ble: false, port: '', device: '', seconds: 0 };
+        return { ok: false, action, error: '面板服务不可用（插件未正确加载）', paused: false, connected: false, ble: false, bleActive: false, port: '', device: '', seconds: 0 };
       }
       if (action === 'pause') {
         if (typeof panel.pauseForScript !== 'function') {

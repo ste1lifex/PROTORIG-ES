@@ -1,6 +1,6 @@
 # dsh-protorig-panel
 
-dsh-protorig-panel 将 PROTORIG ES 用作 480×480 副屏和遥控器。USB 由电脑渲染画面并接收手表触摸，BLE 由手表显示电脑指标和交互卡片。本仓库中的插件版本为 **0.4.21**。
+dsh-protorig-panel 将 PROTORIG ES 用作 480×480 副屏和遥控器。USB 由电脑渲染画面并接收手表触摸，BLE 由手表显示电脑指标和交互卡片。本仓库中的插件版本为 **0.4.22**。
 
 设置页支持设备绑定、显示参数、审批与问答、图片表盘安装、默认表盘下半区换图，以及 Windows/macOS 烧录。
 
@@ -50,12 +50,12 @@ eFuse chip ID 算出。实现见固件 `services/svc_device_id.c`。
 
 ### 从 npm 安装（公网）
 
-插件已发布到公网 npm（当前 0.4.21）：
+插件已发布到公网 npm（当前 **0.4.22**）：
 
 ```bash
-npm i -g dsh-protorig-panel@0.4.21
+npm i -g dsh-protorig-panel@0.4.22
 # 或装进 DSH profile
-dsh plugin --profile <name> add dsh-protorig-panel@0.4.21 --allow-build=@serialport/bindings-cpp
+dsh plugin --profile <name> add dsh-protorig-panel@0.4.22 --allow-build=@serialport/bindings-cpp
 ```
 
 ### macOS 上用 DSH 自带的 pnpm
@@ -66,7 +66,7 @@ dsh plugin --profile <name> add dsh-protorig-panel@0.4.21 --allow-build=@serialp
 cd plugin/dsh-protorig-panel
 ./tools/pnpm-dsh.sh install --frozen-lockfile   # 首次 / 锁文件变更后
 ./tools/pnpm-dsh.sh test                        # 运行插件测试
-./tools/pnpm-dsh.sh pack                        # → dsh-protorig-panel-0.4.21.tgz
+./tools/pnpm-dsh.sh pack                        # → dsh-protorig-panel-0.4.22.tgz
 ```
 
 - 构建脚本白名单在 `pnpm-workspace.yaml` 的 `allowBuilds`（pnpm 11 起不再读
@@ -83,7 +83,7 @@ cd plugin/dsh-protorig-panel
 cd plugin/dsh-protorig-panel
 npm ci                            # 或 npm install
 npm test
-npm pack                          # → dsh-protorig-panel-0.4.21.tgz
+npm pack                          # → dsh-protorig-panel-0.4.22.tgz
 ```
 
 ### 装进 DSH profile / 插件管理器
@@ -97,7 +97,7 @@ npm pack                          # → dsh-protorig-panel-0.4.21.tgz
 > 非交互安装（CLI）时可以直接放行，等价于批准：
 >
 > ```bash
-> dsh plugin --profile <name> add ./dsh-protorig-panel-0.4.21.tgz \
+> dsh plugin --profile <name> add ./dsh-protorig-panel-0.4.22.tgz \
 >   --allow-build=@serialport/bindings-cpp
 > ```
 
@@ -112,7 +112,7 @@ npm_config_store_dir="<dsh-portable-dir>/store" \
 # 装完重启 DSH 宿主（插件在宿主进程内加载）
 ```
 
-也可以用 DSH 的插件管理器装 tarball 路径（`plugin add ./dsh-protorig-panel-0.4.21.tgz`）。
+也可以用 DSH 的插件管理器装 tarball 路径（`plugin add ./dsh-protorig-panel-0.4.22.tgz`）。
 插件靠 `package.json` 的 `dsh.bundle.patch → cordis.patch.yml` 被加载；
 `plugin add` 会把 bundle 追加到 profile 的 `dsh.profile.bundles`。
 
@@ -390,18 +390,21 @@ USB 不在（`link.state.connected === false` 持续 >2.5 s）→ 用 `@stoproce
 
 - 设置页「高级 · 烧录」：预检 → 烧录 → 轮询阶段/日志 → 断电提示（Linux 等无后端平台不渲染）；
 - agent 工具 `protorig_flash { bin, confirm: true, romPort?, baud? }`：不传 `romPort` 时自动判断应用口/下载口（应用口带 `MI_00`，下载口不带），返回
-  `{ ok, stage, seconds, bin, sha8, size, needsPowerCycle, error, logTail }`，
+  `{ ok, stage, failureKind, seconds, bin, sha8, size, needsPowerCycle, error, logTail }`，
   无后端平台直接返回说明并拒绝。
+  失败不再一律 `stage=error` + "没进下载模式 / 端口错"的通用猜测：`failureKind` 区分
+  `tool-crash`（烧录工具/脚本自己崩了）、`no-rom-port`（等不到 ROM 下载口）、
+  `verify-failed`（写进去了但校验失败）；`stage` 保留失败时的阶段，`logTail` 是最后几行原始输出。
 
 ### Agent 工具
 
 | 工具 | 用途 |
 |---|---|
-| `protorig_state` | 只读：连接/模式/电池/亮度/设备编号，agent 自检 |
+| `protorig_state` | 只读：连接/模式/电池/亮度/设备编号，agent 自检；断开时 battery/bright/fps 留空、`stale=true`，device 标 `(上次)` |
 | `protorig_face` | 表盘 `status`/`switch`/`install`/`pcmode` |
 | `protorig_panel` | 默认表盘下半区 `status`/`install`/`clear`（480×232 I8，写 media 分区；install 需 `confirm:true`） |
-| `protorig_conn` | 让出/收回串口与 BLE：`status`/`pause`（默认 120 s，到期自动恢复）/`resume`。**跑 CLI、`ble-e2e`、串口助手或自定义脚本前先 pause**，否则口被插件占用或刚让开又被抢回 |
-| `protorig_flash` | 烧录（必须 `confirm:true`，烧完人工断电）；不传 `romPort` 时自动判断应用/下载模式；spawn 失败只报错不崩宿主 |
+| `protorig_conn` | 让出/收回串口与 BLE：`status`/`pause`（默认 120 s，到期自动恢复）/`resume`。**跑 CLI、`ble-e2e`、串口助手或自定义脚本前先 pause**，否则口被插件占用或刚让开又被抢回；返回 `bleActive`（BLE 扫描/启动也算通道可用） |
+| `protorig_flash` | 烧录（必须 `confirm:true`，烧完人工断电）；不传 `romPort` 时自动判断应用/下载模式；spawn 失败只报错不崩宿主；失败带 `failureKind` + 原始 `logTail` |
 | `protorig_notify` | USB 限时通知卡（1–30 s，可选震动，按圆形安全区排版；标题≤24/正文≤100）；BLE 只震动；审批/问答在屏时返回忙 |
 | `protorig_vibrate` | 震动 `ms`（20–2000）×`times`（1–5） |
 | `protorig_screenshot` | 同一 renderer 重渲当前画面为 480×480 PNG，返回本机路径；需电脑模式 |
