@@ -1,5 +1,11 @@
 # 更新日志
 
+## 2026-12-01 · 插件 0.4.23（文档版）
+
+- 只更新文档，**代码与 0.4.22 相同**：插件 README 开头加升级须知——本插件注册 agent 工具、带客户端 bundle、依赖原生模块（serialport / noble / canvas），宿主无法热替换，**升级后必须重启 DSH 才会加载新版本**。
+- 说明「更新报错但可能已经装上」：DSH 安装失败时只回滚 `package.json` / `pnpm-lock.yaml`，**不回滚 `node_modules`**；Windows 上宿主占用 `@serialport/bindings-cpp` 时 pnpm 替换会报 `EPERM`，于是可能出现"报错但文件已是新版本"。补充了核对版本与 `pnpm install --frozen-lockfile` 收敛步骤，以及最稳的「退出 DSH 再升级」顺序。
+- **npm 包**：`dsh-protorig-panel@0.4.23` 已发布到[公网 npm](https://www.npmjs.com/package/dsh-protorig-panel)。
+
 ## 2026-12-01 · 插件 0.4.22
 
 - **修 `protorig_conn` 报 invalid output**：`pause`/`resume`/`status` 的返回值里一直带着 `bleActive`，但工具输出 schema 没声明它，宿主会把整次调用判成非法——其实动作已经生效（`pause` 确实让出了串口）。补上字段后三个动作都能正常返回。
