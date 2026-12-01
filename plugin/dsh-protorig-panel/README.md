@@ -4,6 +4,13 @@ dsh-protorig-panel 将 PROTORIG ES 用作 480×480 副屏和遥控器。USB 由�
 
 设置页支持设备绑定、显示参数、审批与问答、图片表盘安装、默认表盘下半区换图，以及 Windows/macOS 烧录。
 
+> ⚠️ **升级后必须重启 DSH 宿主**：本插件注册了 agent 工具、带客户端 bundle，并依赖原生模块（serialport / noble / canvas），
+> 宿主无法热替换，更新完成后要重启 DSH 才会真正加载新版本。
+>
+> 更新弹窗如果报错，先别认定没升级：Windows 上宿主占用 `@serialport/bindings-cpp`，pnpm 替换它会报 `EPERM`；
+> DSH 失败时只回滚 `package.json` / `pnpm-lock.yaml`，**不回滚 `node_modules`**，于是可能出现"报错但文件已是新版本"。
+> 重启后按[升级](#升级)一节核对版本；最稳的做法是**退出 DSH 再升级**。
+
 ## 平台支持
 
 | 能力 | Windows | macOS | 说明 |
@@ -115,6 +122,39 @@ npm_config_store_dir="<dsh-portable-dir>/store" \
 也可以用 DSH 的插件管理器装 tarball 路径（`plugin add ./dsh-protorig-panel-0.4.22.tgz`）。
 插件靠 `package.json` 的 `dsh.bundle.patch → cordis.patch.yml` 被加载；
 `plugin add` 会把 bundle 追加到 profile 的 `dsh.profile.bundles`。
+
+### 升级
+
+插件在宿主里注册了 agent 工具、带客户端 bundle，并依赖原生模块（serialport / noble / canvas），**DSH 无法热替换**，
+所以升级要完整走三步，少一步就会表现为"升级没生效"：
+
+1. **停旧版并移除**：插件管理器先卸载旧版本、停掉插件（释放串口 / BLE 会话）；
+2. **装新版**：pnpm 安装目标版本；
+3. **重启 DSH**：宿主重新加载后新版本才生效。
+
+**报错也可能已经装上了**：DSH 在安装失败时只恢复 `package.json` 和 `pnpm-lock.yaml`，**不恢复 `node_modules`**。
+Windows 上如果宿主正占用 `@serialport/bindings-cpp`，pnpm 替换它会报 `EPERM`，于是可能弹"更新失败"，但包文件其实已经换成新版本。
+重启后先核对两处版本是否一致，不一致就是卡在半更新状态：
+
+```bash
+# 在 DSH profile 目录（Windows 默认 ~/.dsh/profiles/desktop；用 DSH 自带 pnpm 或系统 pnpm）
+node -p "require('./node_modules/dsh-protorig-panel/package.json').version"
+# 与 profile 的 package.json 里记的版本对比：
+#   不一致 → pnpm install --frozen-lockfile  回到锁文件版本，再按下面顺序重装
+#   一致   → 正常
+```
+
+**最稳的升级顺序**（任何一步失败都不会留下半更新状态）：
+
+```bash
+# 1) 退出 DSH 桌面端
+# 2) 在 profile 目录安装目标版本
+pnpm add dsh-protorig-panel@<version>
+# 3) 重新打开 DSH
+```
+
+> 插件管理器里"添加插件"对已安装的同名包只会返回「该插件已安装。如需升级，请卸载后重新安装」；
+> 升级请走列表里的「更新」，或先卸载再安装。
 
 ### 依赖与编译（发行版：只有 npm 依赖 + 包内资源）
 
