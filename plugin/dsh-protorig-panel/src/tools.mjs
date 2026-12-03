@@ -22,12 +22,18 @@ function basename(file) {
   return parts[parts.length - 1] || String(file ?? '');
 }
 
-function flashTool({ flash }) {
+function flashTool({ flash, firmware }) {
+  /* 2026-12-03（W2 选型烧录）：工具从"只烧一个路径"扩成四件事，共用一份清单与同一套门禁。
+   *   list     列清单 + 当前板型 + 建议（不需要 confirm）
+   *   install  按清单装（板型门禁 → sha256 → 烧前备份 → 烧 → 回读校验 → 失败回滚）
+   *   rollback 把最近一次烧前备份写回去
+   *   flash    烧本地构建的 bin（清单外的必须给 board，插件拿它核对设备板型） */
   const output = {
     type: 'object',
     additionalProperties: false,
     properties: {
       ok: { type: 'boolean' },
+      action: { type: 'string' },
       stage: { type: 'string' },
       /* 失败归因（flash.mjs 的 classifyFlashFailure）：tool-crash / no-rom-port /
        * verify-failed / unknown。以前失败只有 stage=error，模型只能看到脚本末尾
@@ -41,42 +47,135 @@ function flashTool({ flash }) {
       romPort: { type: 'string' },
       error: { type: 'string' },
       logTail: { type: 'string' },
+      board: { type: 'string' },
+      version: { type: 'string' },
+      verify: { type: 'boolean' },
+      suggest: { type: 'string' },
+      items: { type: 'array', items: { type: 'string' } },
+      backup: { type: 'string' },
+      rollback: { type: 'string' },
     },
-    required: ['ok', 'stage', 'failureKind', 'seconds', 'bin', 'sha8', 'size', 'needsPowerCycle', 'romPort', 'error', 'logTail'],
+    required: [
+      'ok', 'action', 'stage', 'failureKind', 'seconds', 'bin', 'sha8', 'size',
+      'needsPowerCycle', 'romPort', 'error', 'logTail', 'board', 'version', 'verify',
+      'suggest', 'items', 'backup', 'rollback',
+    ],
   };
+
+  /** 所有字段都给默认值：工具输出 schema 是 additionalProperties:false + required 全量，
+   * 少一个字段宿主会拒；宁可返回一堆空串，也不要让一次成功调用因为少字段变成失败。 */
+  const blank = (action) => ({
+    ok: false,
+    action,
+    stage: 'idle',
+    failureKind: '',
+    seconds: 0,
+    bin: '',
+    sha8: '',
+    size: 0,
+    needsPowerCycle: false,
+    romPort: '',
+    error: '',
+    logTail: '',
+    board: '',
+    version: '',
+    verify: false,
+    suggest: '',
+    items: [],
+    backup: '',
+    rollback: '',
+  });
+
+  const fromFlash = (base, value, plan) => ({
+    ...base,
+    ok: value.ok === true,
+    stage: String(value.stage ?? (value.ok ? 'done' : 'error')),
+    failureKind: String(value.failureKind ?? ''),
+    seconds: Number.isFinite(value.seconds) ? value.seconds : 0,
+    bin: String(value.bin ?? plan?.itemPath ?? ''),
+    sha8: String(value.sha8 ?? ''),
+    size: Number.isFinite(value.size) ? value.size : (plan?.size ?? 0),
+    needsPowerCycle: value.needsPowerCycle === true || (value.ok === true && value.phase !== 'refused'),
+    romPort: String(value.romPort ?? ''),
+    error: String(value.error ?? ''),
+    logTail: String(value.logTail ?? ''),
+    board: String(plan?.item?.board ?? plan?.device?.board ?? ''),
+    version: String(plan?.item?.version ?? ''),
+    verify: value.verify === true,
+    suggest: String(value.suggestion ?? ''),
+    backup: value.backup?.dir ? String(value.backup.dir) : '',
+  });
+
   return {
     name: 'protorig_flash',
     description:
-      '把固件烧进 PROTORIG ES 手表（BL616）。不传 romPort 时自动判断应用口/下载口；应用模式会自动 reboot uart。'
-      + '烧写并校验。Windows 调 flash.ps1（脚本路径 PROTORIG_FLASH_SCRIPT 可覆盖）；'
-      + 'macOS 调 SDK 自带的 BLFlashCommand-macos（需要本机已编译固件 + Rosetta 2，'
-      + '见公开仓库的 firmware/README.md）。'
-      + '烧完必须由人手动拨动开关重启（SW2 ON→OFF→ON；拔 USB 不会断开电池供电），软复位不会退出下载模式。'
-      + '烧录期间会暂时关闭手表面板串口。Linux/其它平台没有后端，会直接返回说明并拒绝。',
+      'PROTORIG ES 固件烧录（BL616）。action=list 列清单与当前板型（v16/v17），不需要 confirm；'
+      + 'action=install 按清单装（可给 version，默认最新）：先判板型拒绝跨板、再校验 sha256，'
+      + '烧前把 app(2 MiB)+media(452 KiB) 读出来备份，烧完回读比对 sha256，写后校验失败会自动回滚；'
+      + 'action=rollback 把最近一次备份写回；action=flash 烧本地构建的 bin（清单外的必须给 board）。'
+      + 'Windows 调 flash.ps1；macOS 调 BLFlashCommand-macos（两端同构）。'
+      + '烧完必须由人手动拨动开关重启（SW2 ON→OFF→ON；拔 USB 不会断开电池供电），'
+      + '软复位不会退出下载模式。Linux 没有后端，会直接拒绝。',
     parameters: {
       type: 'object',
       additionalProperties: false,
       properties: {
-        bin: { type: 'string', description: 'bin 文件的绝对路径（.bin）' },
+        action: {
+          type: 'string',
+          enum: ['list', 'install', 'rollback', 'flash'],
+          description: 'list / install / rollback / flash；不传时：给了 bin 就是 flash，否则 list。',
+        },
+        version: {
+          type: 'string',
+          description: 'install 用的清单版本（如 1.7.0）；不传取该板型最新一条。',
+        },
+        bin: { type: 'string', description: 'flash 用的 bin 绝对路径（本地构建 / 清单外的镜像）' },
+        board: {
+          type: 'string',
+          enum: ['v16', 'v17'],
+          description: 'flash 清单外 bin 时的板型；插件会拿它核对设备自报板型，对不上就拒绝。',
+        },
         confirm: {
           type: 'boolean',
-          description: '必须显式传 true 才会真的烧录（防误触发）。烧录中途被打断会让板子停在 ROM 下载模式。',
+          description: 'install/rollback/flash 必须显式 true 才会真的写 flash（防误触发）。',
+        },
+        backup: {
+          type: 'boolean',
+          description: '烧前备份 app+media（默认 true）。只有确定不需要回滚时才关。',
         },
         romPort: {
           type: 'string',
-          description: '可选：板子已经停在 ROM 下载模式时，直接指定 ROM 串口（如 COM5），不经过 reboot uart。',
+          description: '可选：板子已经停在 ROM 下载模式时直接指定 ROM 串口（如 COM5）。',
         },
         baud: { type: 'number', enum: [1000000, 2000000, 3000000], description: 'ROM 烧录波特率，默认 2000000' },
       },
-      required: ['bin'],
+      required: [],
     },
     output: {
       schema: output,
       render(args, value) {
-        const name = basename(value.bin) || basename(args.bin);
+        const name = basename(value.bin) || basename(args?.bin);
+        if (value.action === 'list') {
+          const lines = [
+            `protorig_flash list · board=${value.board || '未知'} · ${value.version || '—'}`,
+            ...value.items.map((line) => `- ${line}`),
+          ];
+          if (value.error) lines.push(`! ${value.error}${value.suggest ? `：${value.suggest}` : ''}`);
+          return asText(lines.join('\r\n'));
+        }
         if (value.ok) {
+          const bits = [
+            `protorig_flash OK · ${value.action}`,
+            `${value.board} ${value.version}`,
+            name ? `${name}` : '',
+            value.size ? `${value.size} B` : '',
+            value.sha8 ? `sha ${value.sha8}` : '',
+            value.seconds ? `${value.seconds}s` : '',
+            value.verify ? '回读校验通过' : '',
+            value.backup ? `备份 ${basename(value.backup)}` : '',
+          ].filter(Boolean);
           return asText(
-            `protorig_flash OK · ${name} · ${value.size} B · sha ${value.sha8} · ${value.seconds}s\r\n`
+            `${bits.join(' · ')}\r\n`
             + '需要手动拨动开关重启：SW2 ON→OFF→ON（拔 USB 不会断开电池供电）。重启后插件会自动重连。',
           );
         }
@@ -91,45 +190,86 @@ function flashTool({ flash }) {
           .join('\n');
         const kind = value.failureKind ? ` · kind=${value.failureKind}` : '';
         return asText(
-          `protorig_flash FAILED · stage=${value.stage}${kind} · ${name}\r\n`
-          + `${value.error || 'unknown error'}${tail ? `\r\n--- log tail (raw) ---\r\n${tail}` : ''}`,
+          `protorig_flash FAILED · action=${value.action} · stage=${value.stage}${kind}`
+          + `${value.board ? ` · ${value.board} ${value.version}` : ''}${
+            value.verify === false && value.stage === 'verify' ? ' · 回读校验失败' : ''}\r\n`
+          + `${value.error || 'unknown error'}`
+          + `${value.suggest ? `\r\n建议：${value.suggest}` : ''}`
+          + `${value.rollback ? `\r\n回滚：${value.rollback}` : ''}`
+          + `${tail ? `\r\n--- log tail (raw) ---\r\n${tail}` : ''}`,
         );
       },
     },
     async execute(args, exec) {
-      if (args?.confirm !== true) {
+      const action = String(args?.action ?? (args?.bin ? 'flash' : 'list'));
+      const base = blank(action);
+      const signal = exec?.signal;
+      const baud = typeof args?.baud === 'number' ? args.baud : undefined;
+
+      if (action === 'list') {
+        const info = await firmware.list();
+        const items = (info.available?.length ? info.available : info.items ?? [])
+          .map((item) => `${item.display}${item.sha256 ? ` · sha ${item.sha256.slice(0, 8)}` : ''}`);
         return {
-          ok: false,
-          stage: 'refused',
-          failureKind: '',
-          seconds: 0,
-          bin: String(args?.bin ?? ''),
-          sha8: '',
-          size: 0,
-          needsPowerCycle: false,
-          romPort: '',
-          error: '未确认：必须传 confirm:true（烧录中途被打断会让板子停在 ROM 模式）',
-          logTail: '',
+          ...base,
+          ok: info.ok === true,
+          stage: 'listed',
+          board: String(info.device?.board ?? ''),
+          version: String(info.recommended?.version ?? ''),
+          items,
+          error: String(info.error ?? ''),
+          suggest: String(info.suggestion ?? ''),
         };
       }
-      const result = await flash.runAndWait(args?.bin, {
-        baud: typeof args?.baud === 'number' ? args.baud : undefined,
-        romPort: typeof args?.romPort === 'string' && args.romPort ? args.romPort : null,
-        signal: exec?.signal,
-      });
-      return {
-        ok: result.ok === true,
-        stage: String(result.stage ?? 'error'),
-        failureKind: String(result.failureKind ?? ''),
-        seconds: Number.isFinite(result.seconds) ? result.seconds : 0,
-        bin: String(result.bin ?? ''),
-        sha8: String(result.sha8 ?? ''),
-        size: Number.isFinite(result.size) ? result.size : 0,
-        needsPowerCycle: result.needsPowerCycle === true,
-        romPort: String(result.romPort ?? ''),
-        error: String(result.error ?? ''),
-        logTail: String(result.logTail ?? ''),
-      };
+
+      if (args?.confirm !== true) {
+        return {
+          ...base,
+          ok: false,
+          stage: 'refused',
+          error: '未确认：必须传 confirm:true（烧录中途被打断会让板子停在 ROM 模式）',
+          suggest: action === 'list' ? '' : '先 action=list 看看清单与板型',
+        };
+      }
+
+      if (action === 'rollback') {
+        const result = await firmware.rollback({ baud, wait: true, signal });
+        return {
+          ...base,
+          ...fromFlash(base, result, null),
+          stage: String(result.stage ?? (result.ok ? 'done' : 'error')),
+          backup: String(result.backup?.app ?? ''),
+          rollback: result.ok ? '完成' : String(result.error ?? ''),
+        };
+      }
+
+      const result = action === 'install'
+        ? await firmware.install({
+          version: String(args?.version ?? ''),
+          baud,
+          backup: args?.backup !== false,
+          wait: true,
+          signal,
+        })
+        : await firmware.installLocalBin({
+          bin: String(args?.bin ?? ''),
+          board: String(args?.board ?? ''),
+          baud,
+          backup: args?.backup !== false,
+          wait: true,
+          signal,
+        });
+      const plan = result.item
+        ? { item: result.item, device: result.device, itemPath: result.item?.file, size: result.size }
+        : null;
+      const mapped = fromFlash(base, result, plan);
+      if (result.rollback?.attempted) {
+        mapped.rollback = result.rollback.ok
+          ? '已用烧前备份回滚'
+          : `回滚失败：${result.rollback.error || 'unknown'}`;
+      }
+      if (result.phase === 'refused') mapped.stage = 'refused';
+      return mapped;
     },
   };
 }
@@ -715,6 +855,10 @@ export function connTool({ panel }) {
       device: { type: 'string' },
       seconds: { type: 'number' },
       error: { type: 'string' },
+      /* 2026-12-03：pause 现在先把表留在"可串口调试"的状态（见 pauseForScript）。 */
+      pcMode: { type: 'boolean' },
+      debug: { type: 'boolean' },
+      notes: { type: 'string' },
     },
   };
   const snapshot = (action, extra = {}) => {
@@ -730,6 +874,9 @@ export function connTool({ panel }) {
       device: String(st.device?.id ?? ''),
       seconds: 0,
       error: '',
+      pcMode: Boolean(st.pcMode),
+      debug: false,
+      notes: '',
       ...extra,
     };
   };
@@ -739,6 +886,9 @@ export function connTool({ panel }) {
       '让出 / 收回手表的串口与 BLE 连接。action=pause 会关串口、停 BLE 并暂停自动重连'
       + '（**跑 CLI 脚本、ble-e2e、串口助手或自定义工具前必须先调**，否则串口被插件占用或刚让开又被抢回）；'
       + 'seconds 是暂停时长（默认 120 s，5–3600），到期自动恢复，脚本崩了也不会永久挂起。'
+      + '**2026-12-03 起 pause 默认 debug：让出之前先发 `pcmode 0`（电脑模式下 CDC RX 归二进制帧，'
+      + 'shell 只收不以 A5 开头的包，不退出来串口命令没有回执）再发 `pds 0`（关自动深睡，否则屏灭进 PDS15 后 USB 整个消失、COM 号没了）；'
+      + 'resume/自动恢复时会把 `pds 1` 还回去。想只让口、不动设备状态就传 debug:false。'
       + 'action=resume 立即恢复连接；action=status 查看当前是否暂停/连的哪个口。',
     parameters: {
       type: 'object',
@@ -746,6 +896,10 @@ export function connTool({ panel }) {
       properties: {
         action: { type: 'string', enum: ['status', 'pause', 'resume'] },
         seconds: { type: 'number', description: 'pause 的暂停秒数（默认 120，范围 5–3600）' },
+        debug: {
+          type: 'boolean',
+          description: 'pause 时先退电脑模式 + 关自动深睡（默认 true；串口调试必须保持 true）。',
+        },
       },
       required: ['action'],
     },
@@ -753,7 +907,13 @@ export function connTool({ panel }) {
       schema: output,
       render(args, value) {
         if (value.action === 'pause') {
-          return asText(`protorig_conn pause · 已让出串口/BLE · ${value.seconds}s 后自动恢复`);
+          return asText(
+            `protorig_conn pause · 已让出串口/BLE · ${value.seconds}s 后自动恢复`
+            + (value.debug
+              ? `\r\n调试态：电脑模式已退（pcMode=${value.pcMode}）、自动深睡已关${value.notes ? ` · ${value.notes}` : ''}；resume/到期会自动 pds 1`
+                + (value.notes ? '\r\n若 COM 口消失：拔插 USB 或拨 SW2 ON→OFF→ON（PDS15 醒来后 CDC 偶发不重新枚举）' : '')
+              : '\r\n（debug:false：只让口，设备状态没动 —— 电脑模式下串口命令可能没有回执）'),
+          );
         }
         if (value.action === 'resume') {
           const via = value.connected && value.port ? `USB ${value.port}`
@@ -778,9 +938,18 @@ export function connTool({ panel }) {
         if (typeof panel.pauseForScript !== 'function') {
           return { ...snapshot(action), ok: false, error: '当前插件版本不支持 pause' };
         }
-        const result = await panel.pauseForScript(args?.seconds ?? 120).catch((error) => ({ error: error.message }));
+        const result = await panel.pauseForScript(args?.seconds ?? 120, { debug: args?.debug !== false })
+          .catch((error) => ({ error: error.message }));
         if (result?.error) return { ...snapshot(action), ok: false, error: String(result.error) };
-        return snapshot(action, { paused: true, connected: false, ble: false, seconds: Number(result?.seconds ?? 0) });
+        return snapshot(action, {
+          paused: true,
+          connected: false,
+          ble: false,
+          seconds: Number(result?.seconds ?? 0),
+          pcMode: result?.debug?.pcMode === true,
+          debug: result?.debug?.debug === true,
+          notes: String(result?.debug?.error ?? ''),
+        });
       }
       if (action === 'resume') {
         const result = await panel.reconnectNow().catch((error) => ({ opened: false, error: error.message }));
@@ -804,12 +973,12 @@ export function connTool({ panel }) {
 }
 
 /** 注册到 DSH tools 服务；没有 tools 服务的 profile 里自动跳过。 */
-export function registerTools(ctx, { panel, flash, logger }) {
+export function registerTools(ctx, { panel, flash, firmware, logger }) {
   if (typeof ctx?.inject !== 'function') return;
   ctx.inject(['tools'], (sctx) => {
     const disposers = [];
     try {
-      disposers.push(sctx.tools.register(flashTool({ flash })));
+      disposers.push(sctx.tools.register(flashTool({ flash, firmware })));
       disposers.push(sctx.tools.register(faceTool({ panel })));
       disposers.push(sctx.tools.register(panelTool({ panel })));
       disposers.push(sctx.tools.register(connTool({ panel })));
@@ -817,7 +986,7 @@ export function registerTools(ctx, { panel, flash, logger }) {
       disposers.push(sctx.tools.register(notifyTool({ panel })));
       disposers.push(sctx.tools.register(vibrateTool({ panel })));
       disposers.push(sctx.tools.register(screenshotTool({ panel })));
-      logger.info('agent 工具已注册：protorig_flash / protorig_face / protorig_panel / protorig_conn / protorig_state / protorig_notify / protorig_vibrate / protorig_screenshot');
+      logger.info('agent 工具已注册：protorig_flash(list/install/rollback/flash) / protorig_face / protorig_panel / protorig_conn / protorig_state / protorig_notify / protorig_vibrate / protorig_screenshot');
     } catch (error) {
       logger.warn(`agent 工具注册失败：${error.message}`);
     }

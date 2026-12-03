@@ -32,7 +32,11 @@ const FLASH_SCRIPT_CANDIDATES = [
 export const DEFAULT_FLASH_SCRIPT = process.env.PROTORIG_FLASH_SCRIPT
   || FLASH_SCRIPT_CANDIDATES.find((candidate) => fs.existsSync(candidate))
   || FLASH_SCRIPT_CANDIDATES[0];
+/* 2026-12-03：烧前备份（读 2 MiB app + 452 KiB media）和烧后回读都会拉长一次任务，
+ * 固定 120 s 会把"正在备份/回读"误判成超时。按时长累加预算，别一刀切放大。 */
 const MAX_JOB_MS = 120000;
+const VERIFY_BUDGET_MS = 60000;
+const jobBudgetMs = (job) => MAX_JOB_MS + (job.verifyRead ? VERIFY_BUDGET_MS : 0);
 const LOG_TAIL_LINES = 16;
 
 /* 仓库根（plugin/src → plugin → V1.6，即本仓库根目录）。UI 里一律显示相对这里的路径，
@@ -458,7 +462,7 @@ export class FlashService {
    * @param {{baud?:number, romPort?:string, retry?:boolean}} opts
    *        romPort 给"从 ROM 口恢复"用：板子已经停在下载模式时 DirectFlash。
    */
-  async start(bin, { baud, romPort = null, retry = false } = {}) {
+  async start(bin, { baud, romPort = null, retry = false, verifyRead = false } = {}) {
     if (!this.supported) {
       return { ok: false, error: windowsOnlyReason(this.platform), unreachable: true, job: this.view() };
     }
@@ -499,6 +503,11 @@ export class FlashService {
       sha8: pre.sha8,
       romPort: resolvedRomPort,
       retry,
+      /* 2026-12-03（W2 选型烧录）：烧后校验用 BLFlashCommand 自己的设备侧 SHA
+       * （同一次 ROM 会话里完成）。烧前备份**不在这里做**：ROM 工具一次调用只能一个
+       * 操作，先读一次会让随后的写入握不上手（实测），备份由 FirmwareService 用
+       * 清单里的已知良好镜像落盘。 */
+      verifyRead: verifyRead === true,
       stage: romPort ? 'wait-rom' : 'starting',
       running: true,
       ok: false,
@@ -529,8 +538,8 @@ export class FlashService {
   }
 
   /** 启动并等待结束（给 agent 工具用）。 */
-  async runAndWait(bin, { baud, signal, romPort } = {}) {
-    const started = await this.start(bin, { baud, romPort });
+  async runAndWait(bin, { baud, signal, romPort, verifyRead } = {}) {
+    const started = await this.start(bin, { baud, romPort, verifyRead });
     if (!started.ok) return { ok: false, stage: 'error', error: started.error };
     const job = this.job;
     const onAbort = () => this.abort('调用方取消');
@@ -589,6 +598,8 @@ export class FlashService {
       '-Baud',
       String(job.baud),
     ];
+    /* 2026-12-03：-VerifyRead = 解析工具打印的设备侧 SHA（不回读，原因见 start()）。 */
+    if (job.verifyRead) args.push('-VerifyRead');
     if (job.romPort) {
       /* 板子停在 ROM 口时插件也可能已经把它当手表连上了；不先关链路，BLFlashCommand 会 Access denied。 */
       await this.panel?.suspendForFlash?.();
@@ -647,7 +658,7 @@ export class FlashService {
     child.unref?.();
 
     const state = { offset: 0 };
-    const deadline = Date.now() + MAX_JOB_MS;
+    const deadline = Date.now() + jobBudgetMs(job);
     let gone = 0;
     while (true) {
       await sleep(300);
@@ -679,7 +690,7 @@ export class FlashService {
         return false;
       }
       if (Date.now() > deadline) {
-        job.error = `烧录超时（>${MAX_JOB_MS / 1000}s）`;
+        job.error = `烧录超时（>${jobBudgetMs(job) / 1000}s）`;
         this.#kill(job);
         return false;
       }
@@ -742,6 +753,9 @@ export class FlashService {
         job.ok = true;
         job.stage = 'done';
         job.needsPowerCycle = true;
+        /* 烧后校验（2026-12-03）：-VerifyRead 让 flash.ps1 解析工具打印的主机/设备 SHA，
+         * 不一致时脚本 exit 2 → 走失败分支。这里能到就是通过。 */
+        job.verify = job.verifyRead === true;
         this.logger.info(`烧录成功：${path.basename(job.bin)} sha=${job.sha8}（等待手动拨动开关重启 SW2 ON→OFF→ON）`);
       }
     } catch (error) {

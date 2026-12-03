@@ -21,6 +21,7 @@ import { MacFlashService } from './flash-mac.mjs';
 import { BalanceService } from './balance.mjs';
 import { registerTools } from './tools.mjs';
 import { registerRoutes } from './routes.mjs';
+import { FirmwareService } from './firmware-service.mjs';
 import { withFileLog } from './log-file.mjs';
 
 export const name = 'dsh-protorig-panel';
@@ -66,8 +67,11 @@ export function apply(ctx, rawConfig = {}) {
   const flash = flashBackendKind === 'blflashcommand'
     ? new MacFlashService({ panel: host, logger })
     : new FlashService({ panel: host, logger });
-  registerTools(ctx, { panel: host, flash, logger });
-  registerRoutes(ctx, { panel: host, flash, logger, balance });
+  /* 选型烧录（2026-12-03）：清单/板型门禁/烧前备份/回读校验/回滚。
+   * 平台后端还是上面那一个 flash，FirmwareService 只做编排 —— 两端同构靠共用这一层。 */
+  const firmware = new FirmwareService({ panel: host, flash, logger });
+  registerTools(ctx, { panel: host, flash, firmware, logger });
+  registerRoutes(ctx, { panel: host, flash, firmware, logger, balance });
 
   const disposers = [registerApproval(ctx, host, logger), registerQuestions(ctx, host, logger)];
   if (typeof ctx?.on === 'function') {

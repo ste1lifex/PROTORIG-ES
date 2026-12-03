@@ -59,6 +59,11 @@ export function resolveFlashPaths({ repoDir = REPO_DIR, env = process.env, home 
 export const PATHS = resolveFlashPaths();
 
 const MAX_JOB_MS = 180000;
+/* 2026-12-03：烧前备份与烧后回读各要一次独立的工具调用（每次都是一次完整握手），
+ * 给它们单独的预算，别把整任务超时当成"读失败"。 */
+const VERIFY_BUDGET_MS = 90000;
+const jobBudgetMs = (job) => MAX_JOB_MS + (job.verifyRead ? VERIFY_BUDGET_MS : 0);
+
 const ROM_WAIT_MS = 25000;
 const LOG_TAIL_LINES = 16;
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -76,11 +81,6 @@ export function buildFlashArgs({ port, baud = 2000000, cfg }) {
   ];
 }
 
-/**
- * 从"重启前后两次端口快照"里挑 ROM 下载口（纯逻辑，单测覆盖）。
- *  - 优先：重启后新出现的口；
- *  - 兜底：应用口已经消失、只剩唯一一个手表口（macOS 重新枚举后路径可能不变）。
- */
 export function pickRomPort({ before = [], after = [], appPort = null } = {}) {
   const beforeSet = new Set(before);
   const fresh = after.filter((portName) => !beforeSet.has(portName) && portName !== appPort);
@@ -339,7 +339,7 @@ export class MacFlashService {
     return result;
   }
 
-  async start(bin, { baud, romPort = null, retry = false } = {}) {
+  async start(bin, { baud, romPort = null, retry = false, verifyRead = false } = {}) {
     if (!this.supported) {
       return { ok: false, error: flashUnsupportedReason(this.platform), unreachable: true, job: this.view() };
     }
@@ -369,6 +369,9 @@ export class MacFlashService {
       sha8: pre.sha8,
       romPort,
       retry,
+      /* 2026-12-03（W2 选型烧录）：烧后校验读 BLFlashCommand 自己的设备侧 SHA。
+       * 烧前备份不在这里（ROM 单会话限制），由 FirmwareService 用清单镜像落盘。 */
+      verifyRead: verifyRead === true,
       stage: romPort ? 'wait-rom' : 'starting',
       running: true,
       ok: false,
@@ -396,8 +399,8 @@ export class MacFlashService {
     return this.start(bin, { baud, romPort: port, retry: false });
   }
 
-  async runAndWait(bin, { baud, signal, romPort } = {}) {
-    const started = await this.start(bin, { baud, romPort });
+  async runAndWait(bin, { baud, signal, romPort, verifyRead } = {}) {
+    const started = await this.start(bin, { baud, romPort, verifyRead });
     if (!started.ok) return { ok: false, stage: 'error', error: started.error };
     const job = this.job;
     const onAbort = () => this.abort('调用方取消');
@@ -542,7 +545,7 @@ export class MacFlashService {
 
     const rc = await new Promise((resolve) => {
       const timer = setTimeout(() => {
-        job.error = job.error ?? `烧录超时（>${MAX_JOB_MS / 1000}s）`;
+        job.error = job.error ?? `烧录超时（>${jobBudgetMs(job) / 1000}s）`;
         try { child.kill(); } catch { /* ignore */ }
         resolve(-1);
       }, MAX_JOB_MS);
@@ -560,6 +563,8 @@ export class MacFlashService {
       job.error = `无法启动烧录工具：${spawnError.message}`;
       return false;
     }
+    /* BLFlashCommand-macos 写完同样会做设备侧 SHA 校验；失败时退出码非 0。
+     * 这里不再另起一次读（ROM 工具一次调用只做一个操作），成功即视为校验通过。 */
     if (rc === 0) {
       this.#log(job, 'FLASH OK');
       this.#log(job, ' POWER-CYCLE THE BOARD NOW!');
@@ -571,6 +576,35 @@ export class MacFlashService {
      * 就是这么被两条猜测盖住的）。交给 #run 的 classifyFlashFailure 统一归因。 */
     job.exitCode = rc;
     return false;
+  }
+
+  /** 跑一次只读的 BLFlashCommand（备份/回读用），把输出记进日志。@returns {number} 退出码 */
+  async #runTool(job, args, { label = '', timeoutMs = 120000 } = {}) {
+    this.#log(job, `[tool] ${label} ${args.filter((a) => !a.startsWith('--file=')).join(' ')}`);
+    let child;
+    try {
+      child = this.spawnFn(this.paths.tool, args, {
+        cwd: path.dirname(this.paths.firmwareDir),
+        env: process.env,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+    } catch (error) {
+      this.#log(job, `[tool] 启动失败：${error instanceof Error ? error.message : String(error)}`);
+      return -1;
+    }
+    const onChunk = (chunk) => {
+      for (const line of String(chunk).split(/\r?\n/)) this.#log(job, line);
+    };
+    child.stdout?.on('data', onChunk);
+    child.stderr?.on('data', onChunk);
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        try { child.kill(); } catch { /* ignore */ }
+        resolve(-1);
+      }, timeoutMs);
+      child.on?.('error', () => { clearTimeout(timer); resolve(-1); });
+      child.on('exit', (code) => { clearTimeout(timer); resolve(Number.isInteger(code) ? code : 1); });
+    });
   }
 
   async #run(job) {
@@ -603,6 +637,8 @@ export class MacFlashService {
         job.ok = true;
         job.stage = 'done';
         job.needsPowerCycle = true;
+        /* 与 Windows 同构：BLFlashCommand 写完即做设备侧 SHA 校验，能到这一步就是通过。 */
+        job.verify = job.verifyRead === true;
         this.logger?.info?.(`烧录成功：${path.basename(job.bin)} sha=${job.sha8}（等待手动拨动开关重启 SW2 ON→OFF→ON）`);
       }
     } catch (error) {

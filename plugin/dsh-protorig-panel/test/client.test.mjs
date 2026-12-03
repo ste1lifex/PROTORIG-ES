@@ -321,13 +321,13 @@ test('设置页：高级默认折叠；展开后有链路/烧录/关于（Window
     app.render();
     await settle(30);
     const closed = app.render();
-    assert.doesNotMatch(closed.html, /flashBin/, '高级折叠时不渲染烧录内容');
+    assert.doesNotMatch(closed.html, /fwLocalBin/, '高级折叠时不渲染烧录内容');
     const advanced = closed.elements.find((el) => el.props?.title === 'advanced');
     assert.equal(advanced.props.open, false);
 
     advanced.props.onToggle(); // 用户点开「高级」
     const opened = app.render();
-    assert.match(opened.html, /flashBin/, 'Windows 展开后应出现烧录');
+    assert.match(opened.html, /fwLocalBin/, 'Windows 展开后应出现烧录');
     assert.match(opened.html, /resetCache/);
     assert.match(opened.html, /aboutText/);
     assert.match(opened.html, /dsh-protorig-panel v\d+\.\d+\.\d+/, '关于里带版本号（随 package.json 更新）');
@@ -415,7 +415,7 @@ test('设置页：macOS 渲染烧录（BLFlashCommand-macos 后端，2026-11-08 
     const advanced = closed.elements.find((el) => el.props?.title === 'advanced');
     advanced.props.onToggle();
     const opened = app.render();
-    assert.match(opened.html, /flashBin/, 'macOS 有烧录分组');
+    assert.match(opened.html, /fwLocalBin/, 'macOS 有烧录分组');
     assert.match(opened.html, /flashHintMac/, 'macOS 用 BLFlashCommand 的说明（t() 在测试里返回 key）');
     assert.doesNotMatch(opened.html, /flashUnsupported/);
     assert.match(opened.html, /\/dev\/cu\.usbmodem14201/, 'macOS 端口路径照常显示');
@@ -438,7 +438,7 @@ test('设置页：无烧录后端的平台（Linux）只显示一行说明', asy
     advanced.props.onToggle();
     const opened = app.render();
     assert.match(opened.html, /flashUnsupported/, 'Linux 只显示"只在 Windows/macOS 可用"（t() 在测试里返回 key）');
-    assert.doesNotMatch(opened.html, /flashBin/);
+    assert.doesNotMatch(opened.html, /fwLocalBin/);
   } finally {
     app.cleanup();
   }

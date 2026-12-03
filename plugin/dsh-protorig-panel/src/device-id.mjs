@@ -58,11 +58,20 @@ export function parseAdminLine(line) {
    * 概览里显示"固件版本"比协议版本更有参考意义。 */
   const fwMatch = /\bfw=([^\s]+)/.exec(raw);
   const fw = fwMatch?.[1] ?? '';
-  const buildMatch = /\bbuild=([^\r\n]+)/.exec(raw);
+  /* 2026-12-03：固件报板型（board_id.h，构建期）+ U5 运行期实读。
+   *   board=v17 imu=lis2dw12    1.7 固件（board 与 imu 一致）
+   *   board=v17 imu=none        编的是 1.7、板子上读不到 U5 → 固件/板子对不上
+   *   两个都没有                  1.6 线固件（插件按 v16 兜底，见 firmware.mjs）
+   * build= 改成"遇到下一个字段就停"：字段顺序以后再调，也不会把板型吞进构建时间。 */
+  const boardMatch = /\bboard=(v1[67])\b/.exec(raw);
+  const imuMatch = /\bimu=([A-Za-z0-9_]+)\b/.exec(raw);
+  const buildMatch = /\bbuild=(.+?)(?=\s+(?:board|imu|fw)=|$)/.exec(raw);
   const build = buildMatch?.[1]?.trim() ?? '';
+  const board = boardMatch?.[1] ?? '';
+  const imu = imuMatch?.[1] ?? '';
   // 8 B 全 0（或压根没 chip）说明 efuse 读失败，编号会回落 0x7C3E82
   const chipOk = chip.length === 16 && !/^0+$/.test(chip);
-  return { admin, chip, chipOk, fw, build, raw };
+  return { admin, chip, chipOk, fw, build, board, imu, raw };
 }
 
 /**

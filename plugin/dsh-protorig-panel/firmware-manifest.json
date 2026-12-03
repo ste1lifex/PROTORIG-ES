@@ -1,0 +1,16 @@
+{
+  "schema": 1,
+  "updated": "2026-12-03",
+  "note": "公开仓只带 1.6 线固件（1.7 尚未公开发布，V1.7 固件不进本仓）。条目改动必须同步 sha256/size —— 插件只烧与清单一致的 bin。",
+  "items": [
+    {
+      "board": "v16",
+      "version": "1.6.0",
+      "file": "firmware/protorig_v16_1.6.0.bin",
+      "sha256": "ec8da91283920ce893c8910440827e300af3e83b5dedecd87ee7b2ad300e36e7",
+      "size": 1708160,
+      "built": "Nov 15 2026 14:16",
+      "notes": "1.6.0 对外基线（2026-11-15 发布版）。板型 v16：跑它的 adminid 没有 board 字段，插件按 fw=1.6.x 推断。"
+    }
+  ]
+}

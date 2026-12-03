@@ -154,6 +154,44 @@ function stubFlash(view = {}) {
   return { runAndWait: async () => view };
 }
 
+/* 2026-12-03：protorig_flash 改成"清单 + 选型烧录"，工具现在只跟 FirmwareService 打交道。
+ * flash 替身留着是因为 registerTools 的签名没变（旧调用方还传它）。 */
+function stubFirmware(result = {}) {
+  const base = {
+    ok: true,
+    phase: 'done',
+    stage: 'done',
+    failureKind: '',
+    seconds: 1,
+    item: { board: 'v17', version: '1.7.0', file: 'firmware/v17.bin' },
+    device: { board: 'v17', label: 'V1.7' },
+    bin: '/tmp/protorig.bin',
+    sha8: 'DEADBEEF',
+    size: 1024,
+    needsPowerCycle: true,
+    romPort: '',
+    verify: true,
+    backup: { dir: '/tmp/backup-1', app: { path: '/tmp/backup-1/app-image.bin' } },
+    error: '',
+    logTail: '',
+    rollback: { attempted: false, ok: false, error: '' },
+  };
+  return {
+    list: async () => ({
+      ok: true,
+      device: { board: 'v17', label: 'V1.7', source: 'reported', imu: 'lis2dw12', mismatch: '' },
+      items: [{ board: 'v17', version: '1.7.0', display: 'V1.7 1.7.0 · v17.bin', sha256: 'a'.repeat(64) }],
+      available: [{ board: 'v17', version: '1.7.0', display: 'V1.7 1.7.0 · v17.bin', sha256: 'a'.repeat(64) }],
+      recommended: { version: '1.7.0' },
+      error: '',
+      suggestion: '',
+    }),
+    install: async () => ({ ...base, ...result }),
+    installLocalBin: async () => ({ ...base, ...result }),
+    rollback: async () => ({ ...base, ...result }),
+  };
+}
+
 /** 抓一个工具执行后的输出，按它自己的 output.schema 校验（只覆盖本插件用到的 JSON Schema 子集）。 */
 function assertOutputSchema(tool, value, label = tool.name) {
   const schema = tool.output?.schema;
@@ -178,7 +216,7 @@ function assertOutputSchema(tool, value, label = tool.name) {
   }
 }
 
-function registerAll(panel, flash) {
+function registerAll(panel, flash, firmware = stubFirmware()) {
   const tools = [];
   const ctx = {
     inject: (names, apply) => apply({
@@ -190,7 +228,7 @@ function registerAll(panel, flash) {
       },
     }),
   };
-  registerTools(ctx, { panel, flash, logger: silent });
+  registerTools(ctx, { panel, flash, firmware, logger: silent });
   assert.equal(tools.length, 8, '八个 agent 工具都要注册');
   return tools;
 }
@@ -202,7 +240,7 @@ test('所有工具的输出都落在各自 output.schema 里（A 类 bug 的通�
     sha8: 'DEADBEEF', size: 1024, needsPowerCycle: false, romPort: '', error: '工具崩溃', logTail: 'Traceback',
   }));
   const args = {
-    protorig_flash: { bin: '/tmp/x.bin', confirm: true },
+    protorig_flash: { action: 'list' },
     protorig_face: { action: 'status' },
     protorig_panel: { action: 'status' },
     protorig_conn: { action: 'status' },
@@ -291,16 +329,13 @@ test('protorig_notify：panel 走短返回分支时也要补齐 required 字段'
 });
 
 test('protorig_flash 渲染：过滤两条通用猜测，保留原始 logTail，并给出 failureKind', async () => {
-  const flash = stubFlash({
+  const firmware = stubFirmware({
     ok: false,
     stage: 'flash',
     failureKind: 'tool-crash',
     seconds: 3,
-    bin: '/tmp/protorig.bin',
-    sha8: 'DEADBEEF',
-    size: 1024,
+    verify: false,
     needsPowerCycle: false,
-    romPort: '',
     error: '烧录工具在写入阶段崩溃（exit=2）',
     logTail: [
       'romport: COM5',
@@ -313,7 +348,7 @@ test('protorig_flash 渲染：过滤两条通用猜测，保留原始 logTail，
       "  - wrong port: -Port COMx (download mode shows as 'Bouffalo CDC DEMO')",
     ].join('\n'),
   });
-  const tool = registerAll(fullPanel(), flash).find((item) => item.name === 'protorig_flash');
+  const tool = registerAll(fullPanel(), stubFlash(), firmware).find((item) => item.name === 'protorig_flash');
   const out = await tool.execute({ bin: '/tmp/protorig.bin', confirm: true });
   assert.equal(out.failureKind, 'tool-crash');
   const rendered = tool.output.render({ bin: '/tmp/protorig.bin' }, out).map((block) => block.text).join('');

@@ -1,6 +1,6 @@
 {
   "name": "dsh-protorig-panel",
-  "version": "0.4.23",
+  "version": "0.4.24",
   "description": "PROTORIG ES 手表电脑模式插件：USB 像素副屏 + 脏块渲染 + 审批/问答 + 跨平台设备身份（admin_id）；烧录（Windows/macOS）",
   "type": "module",
   "license": "MIT",
@@ -61,7 +61,7 @@
     "panel": "node tools/cli.mjs panel",
     "touch": "node tools/cli.mjs touch",
     "sync": "node tools/cli.mjs sync",
-    "test": "node --test",
+    "test": "node --test --test-force-exit",
     "pack": "npm pack --dry-run",
     "check:release": "node tools/check-release.mjs"
   },
@@ -74,6 +74,8 @@
     "systeminformation": "^5.33.19"
   },
   "files": [
+    "firmware",
+    "firmware-manifest.json",
     "assets",
     "design",
     "src",

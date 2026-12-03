@@ -201,6 +201,10 @@ export class PanelService {
     this.firmwareVersion = '';
     /** 固件构建时间（adminid 的 build= 字段；同版本号区分不同构建）。 */
     this.firmwareBuild = '';
+    /** 板型（adminid 的 board= 字段，2026-12-03；1.6 线固件没有 → ''）。 */
+    this.firmwareBoard = '';
+    /** U5 运行期实读（adminid 的 imu= 字段；'' = 旧固件没报）。 */
+    this.firmwareImu = '';
     /** 身份来源：'usb' | 'ble' | null。 */
     this.deviceSource = null;
     /** 串口路径 → 已探明的 admin_id（'' = 探过但没问出来）。换表保护靠它挑口。 */
@@ -223,6 +227,8 @@ export class PanelService {
     this.lastIdentityWarn = '';
     /** 烧录期间暂停 USB 重连，直到应用口（MI_00 / 原 COM）重新出现。 */
     this.flashHold = false;
+    /** pauseForScript 调试态：给台架脚本关过自动深睡（`pds 0`），重连后要 `pds 1` 还回去。 */
+    this.debugSleepOff = false;
     /** 表盘操作期间保持手表模式：抑制"收到 PC 1 就自动握手回电脑模式"（P8/P9）。 */
     this.faceHold = false;
     this.appPortBeforeFlash = null;
@@ -494,7 +500,13 @@ export class PanelService {
         path = candidate.path;
       }
       if (!path) {
-        const error = new Error('没找到手表：期望 VID 349B / PID 6160 的 USB 串口');
+        /* 2026-12-03：板子从 PDS15 醒来后 USB CDC 偶尔不会重新枚举（AGENTS 坑 17，
+         * 真机遇到过：串口一直不出现，拔插 USB 立刻恢复）。把这条写进提示，
+         * 免得用户/agent 反复重连等一个永远不会出现的口。 */
+        const error = new Error(
+          '没找到手表：期望 VID 349B / PID 6160 的 USB 串口'
+          + '（若刚让出串口或表睡过，USB 可能没重新枚举：拔插 USB，或拨 SW2 ON→OFF→ON）',
+        );
         if (!this.warnedNoDevice) {
           this.warnedNoDevice = true;
           this.logger.info(`${error.message}；每 ${this.config.reconnectDelayMs} ms 探测一次`);
@@ -548,6 +560,16 @@ export class PanelService {
       void this.#tryOpen();
     }, this.config.reconnectDelayMs);
     this.openTimer.unref?.();
+  }
+
+  /** 等一个条件成立（短的轮询等待），返回是否等到。设备状态确认用，别当通用 sleep。 */
+  async #waitFor(predicate, timeoutMs = 800, stepMs = 60) {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (predicate()) return true;
+      await sleep(stepMs);
+    }
+    return predicate();
   }
 
   /* ------------------------------------------------------------ 设备身份 */
@@ -664,7 +686,8 @@ export class PanelService {
     if (verified && verified.path === this.link.path && verified.admin
       && verified.admin === normalizeAdminId(this.deviceId)) {
       return {
-        admin: verified.admin, chip: '', chipOk: false, fw: this.firmwareVersion, build: this.firmwareBuild, cached: true,
+        admin: verified.admin, chip: '', chipOk: false, fw: this.firmwareVersion, build: this.firmwareBuild,
+        board: this.firmwareBoard, imu: this.firmwareImu, cached: true,
       };
     }
     for (let attempt = 1; attempt <= 2; attempt += 1) {
@@ -767,6 +790,9 @@ export class PanelService {
         this.portIdentity.set(this.link.path, identity.admin);
         if (identity.fw) this.firmwareVersion = identity.fw;
         if (identity.build) this.firmwareBuild = identity.build;
+        /* board/imu 空串也要写：同一块表换过固件（1.6 → 1.7）后不能留着旧值。 */
+        this.firmwareBoard = identity.board ?? '';
+        this.firmwareImu = identity.imu ?? '';
       } else {
         /* 问不出身份（旧固件/串口被占用）：清掉上一块表留下的编号，
          * 界面上显示"未识别"比显示错编号好（项目原则：不显示假数据）。 */
@@ -776,12 +802,21 @@ export class PanelService {
           this.deviceId = '';
           this.deviceSource = null;
         }
+        this.firmwareBoard = '';
+        this.firmwareImu = '';
       }
       const verdict = this.#acceptIdentity(identity);
       if (verdict === 'mismatch' || verdict === 'unknown-skip') {
         // 身份已经记进 portIdentity（上面那段），关掉这个口，让下一轮挑别的候选
         await this.link.close().catch(() => {});
         return;
+      }
+      /* 台架调试态还回去：pauseForScript 给脚本关过自动深睡（`pds 0`），
+       * 重连进电脑模式前先恢复，否则这块表会一直不睡、续航被悄悄吃掉。 */
+      if (this.debugSleepOff) {
+        await this.link.shell('pds 1').catch(() => {});
+        this.debugSleepOff = false;
+        this.logger.info('调试态结束：自动深睡已恢复（pds 1）');
       }
       this.fb.invalidate(); // 重连后手表没有帧缓存：无论之前发过什么都整屏重发
       this.lastAppliedBrightness = null;
@@ -1039,6 +1074,10 @@ export class PanelService {
       firmwareVersion: this.firmwareVersion || null,
       /** 固件构建时间（"1.6.0 · Nov 14 2026 21:32" 用来区分同版本的不同构建）。 */
       firmwareBuild: this.firmwareBuild || null,
+      /** 板型（adminid board=；1.6 线固件没有 → null，插件按 v16 兜底）。 */
+      firmwareBoard: this.firmwareBoard || null,
+      /** U5 实读（adminid imu=；null = 旧固件没报）。 */
+      firmwareImu: this.firmwareImu || null,
       /** 插件版本（客户端用来确认是否加载了最新 bundle）。 */
       pluginVersion: this.pluginVersion || null,
       balance: this.balance?.publicView?.() ?? null,
@@ -1211,8 +1250,33 @@ export class PanelService {
    *
    * 到期自动恢复：脚本崩了/忘了恢复也不会把插件永久挂起。
    */
-  async pauseForScript(seconds = 120) {
+  async pauseForScript(seconds = 120, { debug = true } = {}) {
     const bounded = Math.min(3600, Math.max(5, Math.round(Number(seconds) || 120)));
+    /* 2026-12-03 现场反馈：原来 pause 只是关串口，手表还停在**电脑模式**。
+     * 电脑模式下 USB CDC 的 OUT 端点归二进制帧（services/svc_pc.c），shell 只收
+     * 不以 0xA5 开头的包；再加上屏灭后看门狗把板子送进 PDS15，USB 会整个消失
+     * （COM 口没了）。于是"让出串口"之后连 `adminid` 都敲不出回执 —— 今天早上
+     * 就是这么被卡住的。现在让出之前先做两件事（拿不到回执也照旧让出，只记原因）：
+     *   1) `pcmode 0`：把 CDC RX 还给 shell；
+     *   2) `pds 0`：关掉自动深睡，USB 不掉、COM 号不变（恢复时由 handshake 再 `pds 1`）。
+     * debug=false 可退回旧行为（只想让口、不想动设备状态时）。 */
+    let prepared = { debug: false, pcMode: false, sleepOff: false, error: '' };
+    if (debug && this.link.state.connected) {
+      try {
+        if (this.link.state.pcMode) {
+          await this.link.shell('pcmode 0').catch(() => {});
+          await this.#waitFor(() => this.link.state.pcMode === false, 800);
+        }
+        prepared.pcMode = this.link.state.pcMode === true;
+        await this.link.shell('pds 0').catch(() => {});
+        prepared.sleepOff = true;
+        this.debugSleepOff = true;
+        prepared.debug = true;
+        prepared.error = prepared.pcMode ? 'pcmode 0 没有回执（设备可能已睡）' : '';
+      } catch (error) {
+        prepared.error = String(error?.message ?? error);
+      }
+    }
     await this.manualDisconnect();
     clearTimeout(this.pauseTimer);
     this.pauseTimer = setTimeout(() => {
@@ -1222,8 +1286,11 @@ export class PanelService {
       void this.reconnectNow().catch(() => {});
     }, bounded * 1000);
     this.pauseTimer.unref?.();
-    this.logger.info(`已让出串口/BLE，${bounded}s 后自动恢复（也可手动 resume）`);
-    return { seconds: bounded, paused: true, state: this.#deviceView() };
+    this.logger.info(
+      `已让出串口/BLE，${bounded}s 后自动恢复（也可手动 resume）`
+      + (prepared.debug ? ` · 调试态：电脑模式已退、自动深睡已关${prepared.error ? `（${prepared.error}）` : ''}` : ''),
+    );
+    return { seconds: bounded, paused: true, debug: prepared, state: this.#deviceView() };
   }
 
   /** 「震动识别」：让当前这块表震一下，确认在操作哪一块。 */

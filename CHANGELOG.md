@@ -1,5 +1,28 @@
 # 更新日志
 
+## 2026-12-03 · 插件 0.4.24（选型烧录 + 串口调试）
+
+- **板型识别与选型烧录**：固件 `adminid` 新增 `board=v16|v17` 与运行期 `imu=`（U5 WHO_AM_I），
+  BLE `GET_INFO` 末尾追加板号字节（旧客户端忽略尾部）。插件据此显示"V1.7 · 1.7.0"，
+  并用内置 `firmware-manifest.json`（board/version/file/sha256）选固件；**跨板型直接拒绝**
+  （1.6/1.7 的 RTC 驱动不同，混烧表现为时间/闹钟乱跳）。1.6 线固件没有 `board=`，按 `fw=1.6.x` 推断。
+- **烧前备份 + 烧后校验 + 失败回滚**：备份把清单里"这块板 + 正在跑的版本"的已知良好镜像复制到
+  `<DATA_DIR>/firmware-backup/<时间>-<板型>-<版本>/app-image.bin`（带 `backup.json`）；
+  烧后校验用 BLFlashCommand 自己打印的主机侧/设备侧 SHA（同一次 ROM 会话，不回读）；
+  写后校验失败会自动把备份镜像写回。手动回滚 `protorig_flash action=rollback`。
+  **为什么不是 flash dump**：ROM 工具一次调用只能做一个操作，先读一次会让随后的写入握不上手
+  （2026-12-03 实测，连续两次调用第二次必然 Handshake failed），详见 README「烧录」。
+- **agent 工具 `protorig_flash` 扩成四个动作**：`list` / `install {version?}` / `rollback` / `flash {bin, board?}`。
+  清单外的本地 bin 必须显式给 `board`，插件拿它核对设备；写 flash 仍要求 `confirm:true`。
+- **串口调试不再"让口即失联"**：`protorig_conn pause` 默认 `debug:true`，让出前先发 `pcmode 0`
+  （电脑模式下 CDC RX 归二进制帧，shell 只收不以 `0xA5` 开头的包）和 `pds 0`
+  （关自动深睡，否则屏灭进 PDS15 后 USB 消失、COM 号没了）；`resume`/到期自动 `pds 1`。
+  找不到串口时提示"USB 可能没重新枚举：拔插 USB 或拨 SW2"（AGENTS 坑 17）。
+- **设置页**：高级 · 烧录改为"当前板型 + 清单版本下拉 + 按清单烧录 / 回滚"，本地 bin 保留为专家模式。
+- **npm 包**：`dsh-protorig-panel@0.4.24`（公开发布包只带 1.6 线固件；V1.7 尚未公开发布，
+  V1.7 工作区的插件副本带 v16 + v17 两条）。
+- 固件 1.6.0 不变；1.7 固件新增 board/imu/GET_INFO 板号，见固件仓库。
+
 ## 2026-12-01 · 插件 0.4.23（文档版）
 
 - 只更新文档，**代码与 0.4.22 相同**：插件 README 开头加升级须知——本插件注册 agent 工具、带客户端 bundle、依赖原生模块（serialport / noble / canvas），宿主无法热替换，**升级后必须重启 DSH 才会加载新版本**。

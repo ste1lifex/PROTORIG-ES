@@ -111,7 +111,7 @@ function query(req) {
 }
 
 /** 注册路由；返回 disposer 列表（供插件卸载）。 */
-export function registerRoutes(ctx, { panel, flash, logger, balance }) {
+export function registerRoutes(ctx, { panel, flash, firmware, logger, balance }) {
   if (typeof ctx?.inject !== 'function') return;
   ctx.inject(['webServer'], (sctx) => {
     const routes = [
@@ -167,6 +167,31 @@ export function registerRoutes(ctx, { panel, flash, logger, balance }) {
           baud: typeof body?.baud === 'number' ? body.baud : undefined,
         });
         return { ...started, job: flash.view() };
+      }),
+      /* ---- 固件清单 / 选型烧录（2026-12-03 · W2） ----
+       * 板型门禁、sha256、备份、回读校验都在 FirmwareService 里；路由只做 HTTP 形状。
+       * install/rollback 用 wait:false 立刻返回 jobId，界面继续轮询已有的 /flash/state。 */
+      route('GET', '/api/dsh-protorig-panel/firmware', async () => {
+        const info = await firmware.list().catch((error) => ({ ok: false, error: error.message }));
+        return { ok: info.ok === true, ...info, flash: flash.view() };
+      }),
+      route('POST', '/api/dsh-protorig-panel/firmware/plan', async (req) => {
+        const body = await readJson(req);
+        const plan = firmware.plan({ version: String(body?.version ?? '') });
+        return { ok: plan.ok === true, ...plan };
+      }),
+      route('POST', '/api/dsh-protorig-panel/firmware/install', async (req) => {
+        const body = await readJson(req);
+        const result = await firmware.install({
+          version: String(body?.version ?? ''),
+          backup: body?.backup !== false,
+          wait: false,
+        });
+        return { ...result, ok: result.ok === true, job: flash.view() };
+      }),
+      route('POST', '/api/dsh-protorig-panel/firmware/rollback', async () => {
+        const result = await firmware.rollback({ wait: false });
+        return { ...result, ok: result.ok === true, job: flash.view() };
       }),
       /* ---- 表盘（P8/P9） ---- */
       route('GET', '/api/dsh-protorig-panel/faces', async () => {

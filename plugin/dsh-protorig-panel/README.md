@@ -422,16 +422,42 @@ USB 不在（`link.state.connected === false` 持续 >2.5 s）→ 用 `@stoproce
 
 1. 预检：文件存在、非空、`.bin`、大小、sha256 前 8 位；macOS 额外检查编译产物/工具/Rosetta；
 2. 暂停面板（关串口、停 BLE、挂起 USB 重连）；
-3. `reboot uart` → 等 ROM 下载口 → 写 flash（boot2 + partition + 应用）→ 校验；
+3. `reboot uart` → 等 ROM 下载口 → **烧前备份** → 写 flash（boot2 + partition + 应用）→ 校验 → **烧后回读**；
 4. 成功后保持 `flashHold`：板子停在 ROM 下载模式，**必须手动拨动开关重启（SW2 ON→OFF→ON；拔 USB 不会断开电池供电）**；
    重启后插件识别原应用口自动重连、重新握手、整屏重发。
 
+### 选型烧录（2026-12-03 起，0.4.24）
+
+固件 `adminid` 会报板型：`board=v17 imu=lis2dw12 fw=1.7.0 …`（1.6 线固件没有 `board=`，
+按 `fw=1.6.x` 推断为 V1.6）。插件据此拒绝**跨板烧录**——1.6 与 1.7 的 RTC 驱动不同
+（SD3010 vs YSN8111，同地址 0x32、寄存器表完全不同），混烧的现象是"时间/闹钟乱跳"，
+不是板坏，事后很难归因。
+
+清单 `firmware-manifest.json` + `firmware/*.bin` 随包发布（`board / version / file / sha256`）：
+
+- **公开 npm 包只带 1.6 线固件**（V1.7 尚未公开发布，1.7 固件不进公开仓）；
+  V1.7 工作区的插件副本带 v16 + v17 两条；
+- 只烧清单内 sha256 匹配的 bin；清单外的本地构建必须显式给 `board`，插件拿它核对设备；
+- **烧前备份**：把清单里"这块板 + 正在跑的版本（找不到就用同板型最新）"的 bin 复制到
+  `<DATA_DIR>/firmware-backup/<时间>-<板型>-<版本>/app-image.bin`，并写 `backup.json`
+  （板型/运行版本/构建时间/admin_id/sha256）。这是**已知良好镜像**备份，不是 flash dump；
+- **烧后校验**：同一个 ROM 会话里，BLFlashCommand 会打印主机侧/设备侧 SHA 并比对
+  （`Verification succeeded`），插件再核对一次并归因到 `verify`；不一致时脚本 exit 2 → `verify-failed`；
+- **失败回滚**：只在"确实写了、且写后校验失败"时自动把备份镜像按普通烧录写回
+  （`no-rom-port` 这类一个字节都没写的失败不回滚）；手动回滚走 `action=rollback`。
+
+> **为什么备份不是 flash dump**（2026-12-03 实测）：BLFlashCommand 一次调用 = 一个 ROM 会话，
+> 会话结束后 ROM 不再接受握手（连续两次调用，第二次必然 `Handshake failed`，等 15 s 也不行）。
+> "先读一份 app 区、再写"在同一次下载模式里做不到，而每次都要人拨 SW2 不现实。
+> 所以备份改成"能开机的已知良好镜像"：回滚效果等价；media 分区本来就不被烧录擦除
+> （boot2/分区表/应用之外都不动），因此不需要 media 备份。
+
 入口两个：
 
-- 设置页「高级 · 烧录」：预检 → 烧录 → 轮询阶段/日志 → 断电提示（Linux 等无后端平台不渲染）；
-- agent 工具 `protorig_flash { bin, confirm: true, romPort?, baud? }`：不传 `romPort` 时自动判断应用口/下载口（应用口带 `MI_00`，下载口不带），返回
-  `{ ok, stage, failureKind, seconds, bin, sha8, size, needsPowerCycle, error, logTail }`，
-  无后端平台直接返回说明并拒绝。
+- 设置页「高级 · 烧录」：当前板型 + 清单版本下拉 + 按清单烧录 / 回滚；本地 bin 仍保留（专家模式）；
+- agent 工具 `protorig_flash`：
+  `action=list`（列清单与板型，不需要 confirm）/ `install {version?}` / `rollback` / `flash {bin, board?}`，
+  写 flash 的动作必须 `confirm: true`；不传 `romPort` 时自动判断应用口/下载口（应用口带 `MI_00`，下载口不带）。
   失败不再一律 `stage=error` + "没进下载模式 / 端口错"的通用猜测：`failureKind` 区分
   `tool-crash`（烧录工具/脚本自己崩了）、`no-rom-port`（等不到 ROM 下载口）、
   `verify-failed`（写进去了但校验失败）；`stage` 保留失败时的阶段，`logTail` 是最后几行原始输出。
@@ -443,8 +469,8 @@ USB 不在（`link.state.connected === false` 持续 >2.5 s）→ 用 `@stoproce
 | `protorig_state` | 只读：连接/模式/电池/亮度/设备编号，agent 自检；断开时 battery/bright/fps 留空、`stale=true`，device 标 `(上次)` |
 | `protorig_face` | 表盘 `status`/`switch`/`install`/`pcmode` |
 | `protorig_panel` | 默认表盘下半区 `status`/`install`/`clear`（480×232 I8，写 media 分区；install 需 `confirm:true`） |
-| `protorig_conn` | 让出/收回串口与 BLE：`status`/`pause`（默认 120 s，到期自动恢复）/`resume`。**跑 CLI、`ble-e2e`、串口助手或自定义脚本前先 pause**，否则口被插件占用或刚让开又被抢回；返回 `bleActive`（BLE 扫描/启动也算通道可用） |
-| `protorig_flash` | 烧录（必须 `confirm:true`，烧完人工断电）；不传 `romPort` 时自动判断应用/下载模式；spawn 失败只报错不崩宿主；失败带 `failureKind` + 原始 `logTail` |
+| `protorig_conn` | 让出/收回串口与 BLE：`status`/`pause`（默认 120 s，到期自动恢复）/`resume`。**跑 CLI、`ble-e2e`、串口助手或自定义脚本前先 pause**，否则口被插件占用或刚让开又被抢回；返回 `bleActive`（BLE 扫描/启动也算通道可用）。`pause` 默认 `debug:true`：让出前先 `pcmode 0` + `pds 0`（见下节），`resume`/到期自动 `pds 1`；只想让口不动设备状态传 `debug:false` |
+| `protorig_flash` | 选型烧录：`list` / `install` / `rollback` / `flash {bin, board}`；写 flash 必须 `confirm:true`，烧完人工断电；烧前备份 + 烧后回读 + 写后校验失败自动回滚；spawn 失败只报错不崩宿主；失败带 `failureKind` + 原始 `logTail` |
 | `protorig_notify` | USB 限时通知卡（1–30 s，可选震动，按圆形安全区排版；标题≤24/正文≤100）；BLE 只震动；审批/问答在屏时返回忙 |
 | `protorig_vibrate` | 震动 `ms`（20–2000）×`times`（1–5） |
 | `protorig_screenshot` | 同一 renderer 重渲当前画面为 480×480 PNG，返回本机路径；需电脑模式 |
@@ -520,6 +546,24 @@ npm pack --dry-run                                # 看发布内容（assets/des
 
 无 USB 的 BLE 联调：拔掉 USB、确认蓝牙已授权后，直接跑 `node tools/reconnect-check.mjs`
 或看插件日志里的「BLE 数字通道已连接」。
+
+### 串口调试：pause 会先把表留在"可调试"状态（2026-12-03）
+
+插件常驻会占着串口，所以跑 CLI / 串口助手 / 自定义脚本前要 `protorig_conn pause`。
+但只关串口有两个坑（2026-12-03 现场踩到，最后是**拔插 USB** 才恢复）：
+
+1. 手表还停在**电脑模式**：电脑模式下 USB CDC 的 OUT 端点归二进制帧（`services/svc_pc.c`），
+   shell 只收不以 `0xA5` 开头的包 —— 串口命令经常没有回执，看起来像"表死了"；
+2. 屏灭后看门狗把表送进 **PDS15**，USB 整个消失、COM 号没了；而 PDS15 醒来后 USB CDC
+   偶发不重新枚举（`AGENTS.md` 坑 17），只能拔插 USB 或拨 SW2 重启。
+
+现在 `pause` 默认 `debug:true`，让出之前先发：
+
+- `pcmode 0` —— 把 CDC RX 还给 shell；
+- `pds 0` —— 关自动深睡，USB 不掉、COM 号不变（`resume`/到期后自动 `pds 1` 还回去）。
+
+拿不到回执也照旧让出，但会在结果里说明；提示里会带"若 COM 口消失：拔插 USB 或拨 SW2"。
+`debug:false` 退回旧行为（只想让口、不想动设备状态时）。
 
 ## 已知限制
 
