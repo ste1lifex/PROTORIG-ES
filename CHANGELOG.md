@@ -1,5 +1,61 @@
 # 更新日志
 
+## 2026-12-09 · 插件 0.4.25 更新链实测 + 文档更正
+
+- **DSH 内更新可用（Windows，宿主运行中）**：公开 0.4.24 → 0.4.25、本地 tarball 0.4.25 → npm 0.4.25、
+  tarball 0.4.25 → 另一个本地 tarball 三条路径都用 DSH 自带 pnpm 实测成功；装完提示重启，重启后加载新版本。
+  **日常升级不需要退出 DSH**。前提是依赖集合不变（0.4.24 与 0.4.25 的 dependencies 完全一致）。
+- 更正 README：删掉"桌面插件管理器的更新还未接入这套流程"和"局域网试验版"两处表述；
+  写清三条实测路径、以及仍然需要退出 DSH 的两类例外（开发期 `link:` junction / 半更新状态），
+  并保留"报错可能已装上、先核对两处版本"的排查说明。
+- 插件本身没有改代码/依赖；0.4.25 仍是烧录链升级。
+- 发版规则（写给以后）：**改原生依赖的版本不能指望宿主内更新**——更新会替换宿主已映射的
+  `.node`，Windows 报 `EPERM`，必须让用户退出 DSH 装一次。依赖不变才能"像其他插件一样更新"。
+
+## 2026-12-04 · 插件 0.4.25（烧录链：进下载模式 / 清单覆盖 / 构建 / 烧后核对）
+
+面向公网的升级版（**公开包仍只带 1.6 线固件**；V1.7 工作区用开发清单看 v17）。
+
+- **进下载模式改由插件自己做**（新 `src/download-mode.mjs`，Windows/macOS 共用）：
+  2026-12-04 真机上 `flash.ps1 -AppPort` 发完 `reboot uart` 空等 25 s 报 `No new port appeared`，
+  而板子还停在应用口回 `adminid`（隔一分钟手动再发一次，ROM 口立刻出现）。现在：
+  先 probe（`adminid`，最多 2 次 × 3 s）确认 shell 活着 → `reboot uart` 最多 3 次（间隔 1.8 s）
+  → 按 USB 描述符认 ROM 口（`VID 349B` 且无 `MI_00`；或"应用口消失 + 唯一手表口"；macOS
+  同路径重新枚举要求"先消失过"）。失败归因拆成两件事：`no-shell-reply`（命令没被 shell 收下）
+  与 `no-rom-port`（口没出现），消息里带 **SW3(BOOT) + SW1(RST)** 手工步骤与最后一次串口记录。
+  Windows 侧因此改用 `flash.ps1 -Port` 直烧（不再把 -AppPort 的空等当唯一路径）。
+- **开发期清单覆盖**（P0-2）：新增 `PROTORIG_MANIFEST` 环境变量与配置 `flash.manifestPath`
+  （运行时现读，不用重启宿主）。公开包内 `firmware-manifest.json` 只带 1.6 线；
+  V1.7 工作区新增 `firmware-manifest.dev.json`（v16 + v17 1.7.2），清单里的 bin 相对清单目录解析。
+  以后把固件复制进 `node_modules/dsh-protorig-panel` 的手抄做法可以停了。
+  `package.json` 的 `files` 改为 `firmware/protorig_v16_*.bin`（v17 bin 与开发清单都不进公开包），
+  `npm run check:release` 新增发布闸门：公开清单出现非 v16 板型 / 引用了不存在的 bin / files 整目录带
+  `firmware`，任一都 FAIL。
+- **本地 bin 的烧前备份降级**（P0-3）：`installLocalBin` 默认 `backup=auto` —— 清单里没有这块板的
+  镜像时"警告 + 跳过"（结果里带 `warning`），不再让默认值把 flash 变成不可用；显式 `backup:true`
+  仍然严格（没有镜像就拒绝），`backup:false` 明确跳过。
+- **新增 `action=build`**（P1-1）：跑固件工程的构建脚本（Windows `firmware/lvgl_test/build.ps1` /
+  macOS `build-mac.sh`，**构建时 TEMP/TMP 指到插件数据目录**——宿主 %TEMP% 不可写就是那天
+  `Permission denied` 的根因），再按"清单外本地构建"烧 `build/build_out/protorig_m2_bl616.bin`；
+  一次调用完成 build + flash，返回 `size / sha256 / buildLogTail`，不改仓库 manifest。
+- **新增 `action=wait-boot`**（P1-2）：烧完 `needsPowerCycle=true`；用户拨 SW2 后轮询应用口，
+  读 `adminid` 的 `fw=`/`build=` 与烧入项比对（`bootVerified / observedFw / observedBuild /
+  expectedFw / expectedBuild`）；面板没连上时用直连探测兜底。本地构建的期望版本读 `fw_version.h`。
+- **新增 `action=enter-download`**：只把板子送进 ROM 下载模式（不烧），返回 `romPort` + transcript，
+  之后可用 `flash {bin, board, romPort}` 直烧。
+- 工具 `protorig_flash` 的 output schema 同步新增 `buildLogTail / bootVerified / observedFw /
+  observedBuild / expectedFw / expectedBuild / warning / manifest`（schema 是 `additionalProperties:false`
+  + required 全量，漏一个字段整次调用就会 invalid output）。
+- 面板新增 `readyForFlash()`（烧录前退电脑模式 + `pds 0`）；**`protorig_conn pause` 不再是烧录前置**，
+  README 口径已同步（pause 只给外部 CLI / 串口助手用）。
+- Windows 与 macOS 同构：两个后端共用 `download-mode.mjs` 与同一套失败归因；macOS 侧删掉重复的
+  等口/reboot 实现。
+- 测试：244 → 270 个用例全绿（新增 `test/download-mode.test.mjs`、`test/firmware-flow.test.mjs`
+  与两端"进下载模式失败/成功"链路）；`npm run check:release` PASS。
+- **真机验收（需要人配合）**：`action=build` 一次完成编译 + 烧录；烧完拨 SW2 后 `action=wait-boot`
+  报 `bootVerified=true`；v16-only 清单 + v17 板 `flash {bin, board:"v17"}` 不再被备份阶段拒绝；
+  "第一次 reboot 无效、第二次成功"的路径由 fake 后端单测覆盖，真机只需确认一次正常烧录即可。
+
 ## 2026-12-03 · 插件 0.4.24（选型烧录 + 串口调试）
 
 - **板型识别与选型烧录**：固件 `adminid` 新增 `board=v16|v17` 与运行期 `imu=`（U5 WHO_AM_I），
