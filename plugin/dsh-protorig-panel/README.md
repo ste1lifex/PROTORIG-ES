@@ -1,6 +1,6 @@
 # dsh-protorig-panel
 
-dsh-protorig-panel 将 PROTORIG ES 用作 480×480 副屏和遥控器。USB 由电脑渲染画面并接收手表触摸，BLE 由手表显示电脑指标和交互卡片。本仓库中的插件版本为 **0.4.25**（公网 npm 上一个公开版是 **0.4.24**，0.4.25 待发布）。
+dsh-protorig-panel 将 PROTORIG ES 用作 480×480 副屏和遥控器。USB 由电脑渲染画面并接收手表触摸，BLE 由手表显示电脑指标和交互卡片。本仓库中的插件版本为 **0.4.25**（已发布到公网 npm）。
 
 设置页支持设备绑定、显示参数、审批与问答、图片表盘安装、默认表盘下半区换图，以及 Windows/macOS 烧录。
 
@@ -55,10 +55,8 @@ eFuse chip ID 算出。实现见固件 `services/svc_device_id.c`。
 ### 从 npm 安装公开版
 
 ```bash
-dsh plugin --profile <name> add dsh-protorig-panel@0.4.24 --save-exact
+dsh plugin --profile <name> add dsh-protorig-panel@0.4.25 --save-exact
 ```
-
-0.4.25 试验版使用本地 tarball 安装。安装前退出要更新的宿主。
 
 ### macOS 上用 DSH 自带的 pnpm
 

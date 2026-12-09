@@ -5,7 +5,7 @@ PROTORIG ES 是一块自制的圆屏智能手表，也可以作为 DeepSeek Harn
 外观主题是《明日方舟：终末地》的非官方二创。
 
 本仓库提供固件 **1.6.0**、DSH 插件 **0.4.25**（源码）、表壳与底座模型，以及原理图 PNG。
-插件已发布到公网 npm：[`dsh-protorig-panel`](https://www.npmjs.com/package/dsh-protorig-panel)（当前 npm 公开版 `0.4.24`；0.4.25 发布后以 `npm view dsh-protorig-panel version` 为准）。
+插件已发布到公网 npm：[`dsh-protorig-panel`](https://www.npmjs.com/package/dsh-protorig-panel)（当前 npm 公开版 `0.4.25`）。
 版本说明见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 功能
