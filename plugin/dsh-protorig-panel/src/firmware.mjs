@@ -17,11 +17,18 @@
  * 用户多点一次，也不要让 1.6 固件落到 1.7 板上。
  */
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 
-/** 清单文件名（放在插件包根目录；npm 包里跟着 src/ 一起发）。 */
+/** 清单文件名（放在插件包根目录；npm 包里跟着 src/ 一起发）。
+ *  2026-12-04：这个默认文件只带**公开**的固件线（现在 = v16 1.6.x）；
+ *  V1.7 工作区的开发清单是 `firmware-manifest.dev.json`（不进 npm 包），
+ *  用 `PROTORIG_MANIFEST` 或配置 `flash.manifestPath` 指过去。 */
 export const MANIFEST_FILE = 'firmware-manifest.json';
+
+/** 开发期清单文件名（V1.7 工作区自带 v16 + v17；不随公开包发布）。 */
+export const DEV_MANIFEST_FILE = 'firmware-manifest.dev.json';
 
 /* 烧前备份（2026-12-03 结论）：存的是**已知良好镜像**，不是 flash dump。
  *
@@ -111,23 +118,68 @@ export function deviceBoard({ board, imu, fw } = {}) {
   };
 }
 
-/** 读清单文件；不存在/格式错都返回 ok:false + 可读的原因（不抛异常）。 */
-export function loadManifest({ dir, file = MANIFEST_FILE, readFile = fs.readFileSync } = {}) {
-  const manifestPath = path.resolve(dir || '.', file);
-  if (!fs.existsSync(manifestPath)) {
-    return { ok: false, path: manifestPath, items: [], error: `清单不存在：${manifestPath}` };
+/**
+ * 清单来源（2026-12-04，P0-2）：**公开包的默认清单只带 1.6 线**，v17 只留在
+ * V1.7 工作区的开发清单里。以前为了在真机上烧 v17，只能把工作区清单和 bin
+ * 手工抄进 `node_modules/dsh-protorig-panel`（插件一升级就没了，也不是正式方案）。
+ *
+ * 解析顺序（每次调用现读，换清单不用重启宿主）：
+ *   1. 环境变量 `PROTORIG_MANIFEST`
+ *   2. 配置 `flash.manifestPath`（设置页/手写 patch 都可）
+ *   3. 插件包根 `<pluginDir>/firmware-manifest.json`（公开包默认）
+ *
+ * 相对路径按插件包根解析；`~` 展开到用户主目录。
+ * 清单里的 `file` 相对**清单文件所在目录**解析（这样覆盖到仓库外也自洽）。
+ *
+ * @returns {{path:string, source:'env'|'config'|'default', override:boolean}}
+ */
+export function resolveManifestSource({ pluginDir = '.', env = process.env, configPath = '' } = {}) {
+  const fromEnv = String(env?.PROTORIG_MANIFEST ?? '').trim();
+  const fromConfig = String(configPath ?? '').trim();
+  const raw = fromEnv || fromConfig;
+  if (raw) {
+    const expanded = raw === '~' || raw.startsWith('~/') || raw.startsWith('~\\')
+      ? path.join(os.homedir(), raw.slice(1))
+      : raw;
+    return {
+      path: path.isAbsolute(expanded) ? expanded : path.resolve(pluginDir || '.', expanded),
+      source: fromEnv ? 'env' : 'config',
+      override: true,
+    };
+  }
+  return { path: path.resolve(pluginDir || '.', MANIFEST_FILE), source: 'default', override: false };
+}
+
+/**
+ * 读清单文件；不存在/格式错都返回 ok:false + 可读的原因（不抛异常）。
+ * @param {{dir?:string, file?:string, manifestPath?:string, readFile?:Function}} opts
+ *        manifestPath 优先（覆盖用），否则 dir + file。
+ */
+export function loadManifest({
+  dir, file = MANIFEST_FILE, manifestPath = '', readFile = fs.readFileSync,
+} = {}) {
+  const manifestPathResolved = path.resolve(manifestPath || path.join(dir || '.', file));
+  const baseDir = path.dirname(manifestPathResolved);
+  if (!fs.existsSync(manifestPathResolved)) {
+    return {
+      ok: false, path: manifestPathResolved, baseDir, items: [], error: `清单不存在：${manifestPathResolved}`,
+    };
   }
   let raw;
   try {
-    raw = readFile(manifestPath, 'utf8');
+    raw = readFile(manifestPathResolved, 'utf8');
   } catch (error) {
-    return { ok: false, path: manifestPath, items: [], error: `读不了清单：${error.message}` };
+    return {
+      ok: false, path: manifestPathResolved, baseDir, items: [], error: `读不了清单：${error.message}`,
+    };
   }
   let parsed;
   try {
     parsed = JSON.parse(raw);
   } catch (error) {
-    return { ok: false, path: manifestPath, items: [], error: `清单不是合法 JSON：${error.message}` };
+    return {
+      ok: false, path: manifestPathResolved, baseDir, items: [], error: `清单不是合法 JSON：${error.message}`,
+    };
   }
   const items = [];
   const problems = [];
@@ -142,12 +194,13 @@ export function loadManifest({ dir, file = MANIFEST_FILE, readFile = fs.readFile
   if (!items.length) {
     return {
       ok: false,
-      path: manifestPath,
+      path: manifestPathResolved,
+      baseDir,
       items: [],
       error: `清单里没有可用条目（${problems.join('；') || 'items 为空'}）`,
     };
   }
-  return { ok: true, path: manifestPath, items, error: '' };
+  return { ok: true, path: manifestPathResolved, baseDir, items, error: '' };
 }
 
 /** 单条清单项：board=v16|v17、version 非空、file 非空、sha256 64 hex。 */

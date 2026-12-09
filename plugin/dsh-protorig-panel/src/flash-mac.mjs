@@ -35,6 +35,7 @@ import { flashUnsupportedReason, isWatchPort, osKind } from './platform.mjs';
 import {
   DATA_DIR, acquireLock, classifyFlashFailure, displayBinPath, releaseLock, resolveBinPath, sha256File,
 } from './flash.mjs';
+import { enterDownloadMode, sendRebootOnPort } from './download-mode.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 
@@ -64,7 +65,6 @@ const MAX_JOB_MS = 180000;
 const VERIFY_BUDGET_MS = 90000;
 const jobBudgetMs = (job) => MAX_JOB_MS + (job.verifyRead ? VERIFY_BUDGET_MS : 0);
 
-const ROM_WAIT_MS = 25000;
 const LOG_TAIL_LINES = 16;
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -79,17 +79,6 @@ export function buildFlashArgs({ port, baud = 2000000, cfg }) {
     '--chipname=bl616',
     `--config=${cfg}`,
   ];
-}
-
-export function pickRomPort({ before = [], after = [], appPort = null } = {}) {
-  const beforeSet = new Set(before);
-  const fresh = after.filter((portName) => !beforeSet.has(portName) && portName !== appPort);
-  if (fresh.length > 0) return fresh[0];
-  if (appPort && !after.includes(appPort)) {
-    const remaining = after.filter((portName) => portName !== appPort);
-    if (remaining.length === 1) return remaining[0];
-  }
-  return '';
 }
 
 /** BLFlashCommand 的日志行 → 烧录阶段（客户端的 stage 显示用）。 */
@@ -177,31 +166,6 @@ export async function defaultListPorts(platform = process.platform) {
   return [...paths];
 }
 
-/** 给应用口发 `reboot uart`（默认行为；测试可注入替身）。 */
-export function sendRebootUart(portPath, { baud = 115200, delayMs = 700 } = {}) {
-  return new Promise((resolve, reject) => {
-    const port = new SerialPort({ path: portPath, baudRate: baud, autoOpen: false });
-    let settled = false;
-    const finish = (error) => {
-      if (settled) return;
-      settled = true;
-      const close = () => (error ? reject(error) : resolve(true));
-      try {
-        port.close(() => close());
-      } catch {
-        close();
-      }
-    };
-    port.open((openError) => {
-      if (openError) return finish(openError);
-      port.write('reboot uart\r\n', (writeError) => {
-        if (writeError) return finish(writeError);
-        return port.drain(() => setTimeout(() => finish(null), delayMs));
-      });
-    });
-  });
-}
-
 /** Rosetta 2 是否可用（SDK 的 BLFlashCommand-macos 是 x86_64）。 */
 export function checkRosetta({ spawnFn = spawn } = {}) {
   return new Promise((resolve) => {
@@ -227,9 +191,14 @@ export class MacFlashService {
     platform = process.platform,
     spawnFn = spawn,
     listPortsFn,
-    sendRebootFn = sendRebootUart,
+    sendRebootFn = sendRebootOnPort,
     rosettaCheckFn = checkRosetta,
     paths = PATHS,
+    /* 2026-12-04：进下载模式改成与 Windows 共用 download-mode.mjs（probe → reboot 重试 →
+     * 按 USB 描述符认 ROM 口）。整体流程与探活都可注入，单测不碰真串口。 */
+    enterDownloadFn = enterDownloadMode,
+    probeShellFn = null,
+    downloadOptions = {},
   } = {}) {
     this.panel = panel;
     this.logger = logger;
@@ -239,6 +208,9 @@ export class MacFlashService {
     this.sendRebootFn = sendRebootFn;
     this.rosettaCheckFn = rosettaCheckFn;
     this.paths = paths;
+    this.enterDownloadFn = enterDownloadFn;
+    this.probeShellFn = probeShellFn;
+    this.downloadOptions = downloadOptions;
     this.job = null;
     this.seq = 0;
     this.appPort = null;
@@ -399,6 +371,34 @@ export class MacFlashService {
     return this.start(bin, { baud, romPort: port, retry: false });
   }
 
+  /** 只把板子送进 ROM 下载模式（不烧）—— 与 Windows 后端同名同语义。 */
+  async enterDownloadMode() {
+    if (!this.supported) {
+      return {
+        ok: false, stage: 'error', failureKind: '', romPort: '', error: flashUnsupportedReason(this.platform), transcript: [],
+      };
+    }
+    if (this.job?.running) return { ok: false, stage: 'error', failureKind: '', romPort: '', error: 'flash-busy', transcript: [] };
+    if (!acquireLock({ pid: process.pid, at: Date.now(), action: 'enter-download', backend: 'macos' })) {
+      return { ok: false, stage: 'error', failureKind: '', romPort: '', error: '另一个烧录正在进行（锁被占用）', transcript: [] };
+    }
+    try {
+      const job = { stage: 'reboot', failureKind: '', error: '', logTail: [], download: null };
+      const romPort = await this.#resolveRomPort(job);
+      return {
+        ok: Boolean(romPort),
+        stage: job.stage,
+        failureKind: job.failureKind,
+        error: job.error,
+        romPort: romPort || '',
+        transcript: job.logTail,
+        download: job.download,
+      };
+    } finally {
+      releaseLock();
+    }
+  }
+
   async runAndWait(bin, { baud, signal, romPort, verifyRead } = {}) {
     const started = await this.start(bin, { baud, romPort, verifyRead });
     if (!started.ok) return { ok: false, stage: 'error', error: started.error };
@@ -435,61 +435,59 @@ export class MacFlashService {
     job.stage = stageOfFlashLine(text, job.stage);
   }
 
-  async #watchPorts() {
-    try {
-      const ports = await this.listPortsFn();
-      return Array.isArray(ports)
-        ? ports.map((port) => (typeof port === 'string' ? port : port?.path)).filter(Boolean)
-        : [];
-    } catch {
-      return [];
-    }
-  }
-
-  /** 应用口还在跑时：发 reboot uart → 等 ROM 口出现。 */
+  /**
+   * 应用口还在跑时：probe（adminid）→ reboot uart（重试）→ 等 ROM 口出现。
+   * 与 Windows 后端共用 download-mode.mjs：失败时同样区分 no-shell-reply / no-rom-port。
+   */
   async #resolveRomPort(job) {
     if (job.romPort) {
+      /* 板子已经停在下载模式：仍然要让开串口，BLFlashCommand 才能打开 */
+      try {
+        await this.panel?.suspendForFlash?.();
+      } catch {
+        /* 让口失败交给工具报错 */
+      }
       job.stage = 'wait-rom';
       return job.romPort;
     }
-    const appPort = await this.panel.suspendForFlash();
+    let appPort = '';
+    try {
+      appPort = (await this.panel.suspendForFlash()) || '';
+    } catch {
+      appPort = '';
+    }
     this.appPort = appPort;
     if (!appPort) throw new Error('找不到应用串口：请插好手表，或用 romPort 指定 ROM 下载口');
 
-    const before = await this.#watchPorts();
-    this.logger?.info?.(`烧录：reboot uart → ${appPort}`);
+    this.logger?.info?.(`烧录：probe → reboot uart → ${appPort}`);
     job.stage = 'reboot';
-    let sendError = null;
-    try {
-      await this.sendRebootFn(appPort);
-    } catch (error) {
-      sendError = error instanceof Error ? error.message : String(error);
-      this.logger?.warn?.(`烧录：reboot uart 发送失败（${sendError}），按"板子已在下载模式"继续尝试`);
-    }
-
-    job.stage = 'wait-rom';
-    const deadline = Date.now() + ROM_WAIT_MS;
-    let seenGone = false;
-    while (Date.now() < deadline) {
-      await sleep(400);
-      const after = await this.#watchPorts();
-      if (!after.includes(appPort)) seenGone = true;
-      const fresh = after.filter((portName) => !before.includes(portName) && portName !== appPort);
-      if (fresh.length > 0) {
-        this.#log(job, `romport: ${fresh[0]}`);
-        return fresh[0];
-      }
-      /* macOS 重新枚举后路径可能和原来一样：确认它先消失过、又回来，就是 ROM 口 */
-      if (seenGone && after.includes(appPort)) {
-        this.#log(job, `romport: ${appPort}（重新枚举后路径不变）`);
-        return appPort;
-      }
-      /* reboot uart 都没发出去，而当前只剩一个手表口：多半本来就在下载模式 */
-      if (sendError && after.length === 1 && after[0] === appPort) {
-        this.#log(job, `romport: ${appPort}（按已在下载模式处理）`);
-        return appPort;
-      }
-    }
+    const entered = await this.enterDownloadFn({
+      appPort,
+      platform: 'darwin',
+      listPortsFn: this.listPortsFn,
+      probeShellFn: this.probeShellFn ?? undefined,
+      sendRebootFn: this.sendRebootFn,
+      logger: this.logger,
+      onStage: (next) => {
+        if (next) job.stage = next;
+      },
+      ...this.downloadOptions,
+    }).catch((error) => ({
+      ok: false, romPort: '', failureKind: 'unknown', error: `进下载模式异常：${error?.message ?? error}`, transcript: [],
+    }));
+    job.download = {
+      ok: entered.ok === true,
+      romPort: entered.romPort || '',
+      reason: entered.reason || '',
+      attempts: entered.attempts ?? 0,
+      failureKind: entered.failureKind || '',
+    };
+    for (const line of Array.isArray(entered.transcript) ? entered.transcript : []) this.#log(job, line);
+    if (entered.ok && entered.romPort) return entered.romPort;
+    job.failureKind = entered.failureKind || 'no-rom-port';
+    job.stage = job.failureKind === 'no-shell-reply' ? 'reboot' : 'wait-rom';
+    job.error = entered.error || '没能进入 ROM 下载模式';
+    this.logger?.warn?.(`进下载模式失败（${job.failureKind}）：${job.error}`);
     return '';
   }
 
@@ -508,11 +506,12 @@ export class MacFlashService {
       + `boot2+partition+app（BLFlashCommand-macos）`,
     );
 
-    /* 2) 找 ROM 下载口 */
+    /* 2) 找 ROM 下载口（probe → reboot 重试 → 按 USB 描述符认口，见 #resolveRomPort） */
     const port = await this.#resolveRomPort(job);
     if (!port) {
-      job.error = `No new port appeared in ${ROM_WAIT_MS / 1000} s.`;
-      this.#log(job, 'No new port appeared; 手工方法：按住 SW3(BOOT) → 点一下 SW1(RST) → 松开 SW3，然后用 romPort 直烧');
+      /* 真因和手工步骤已经由 download-mode.mjs 写进 job.error/failureKind；
+       * 这里不能再盖成 "No new port appeared"，否则 probe 失败会被误归因成"板子没进下载模式"。 */
+      if (!job.error) job.error = '没能进入 ROM 下载模式';
       return false;
     }
     this.#log(job, `[2/3] Flashing to ${port} ...`);
@@ -614,20 +613,23 @@ export class MacFlashService {
         this.logger?.warn?.(`烧录失败（${job.error}），2 s 后自动重试一次`);
         job.error = null;
         job.failureKind = '';
-        job.stage = 'wait-rom';
+        job.stage = job.romPort ? 'wait-rom' : 'reboot';
         await sleep(2000);
         ok = await this.#attempt(job, ++job.attempts);
       }
       if (!ok) {
         job.ok = false;
         /* 与 Windows 后端同一套归因（classifyFlashFailure）：失败阶段保留在 stage 里，
-         * 不再一律改成 error，也不再用"端口不对"之类的猜测代替真因。 */
-        const failure = classifyFlashFailure({
-          lines: job.logTail,
-          exitCode: job.exitCode ?? null,
-          error: job.error ?? '',
-          stage: job.stage,
-        });
+         * 不再一律改成 error，也不再用"端口不对"之类的猜测代替真因。
+         * 进下载模式那一步已经归因过（no-shell-reply / no-rom-port）就不要被覆盖。 */
+        const failure = job.failureKind
+          ? { kind: job.failureKind, stage: job.stage, message: job.error ?? '' }
+          : classifyFlashFailure({
+            lines: job.logTail,
+            exitCode: job.exitCode ?? null,
+            error: job.error ?? '',
+            stage: job.stage,
+          });
         job.failureKind = failure.kind;
         job.stage = failure.stage;
         job.error = failure.message;

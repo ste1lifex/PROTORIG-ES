@@ -1394,6 +1394,31 @@ export class PanelService {
     } catch { /* 没有记录：正常启动 */ }
   }
 
+  /**
+   * 烧录前的最后准备（2026-12-04）：退电脑模式 + 关自动深睡。
+   *
+   * 为什么烧录也要做：进下载模式是**插件自己**发 `reboot uart`（download-mode.mjs），
+   * 电脑模式下 CDC RX 归二进制帧、屏灭后 PDS15 会把 USB 整个带走 —— 这两种状态下
+   * `adminid` 探活会没回执，看起来像"板子不支持"。这里只尽力而为：拿不到回执也继续，
+   * 真结论由 probe 给（区分"命令没回执"与"口没出现"）。
+   */
+  async readyForFlash() {
+    if (!this.link.state.connected) return { ok: false, error: '未连接' };
+    const before = { pcMode: this.link.state.pcMode === true };
+    try {
+      if (before.pcMode) {
+        await this.link.shell('pcmode 0').catch(() => {});
+        await this.#waitFor(() => this.link.state.pcMode === false, 800);
+      }
+      await this.link.shell('pds 0').catch(() => {});
+      this.debugSleepOff = true;
+      this.logger.debug?.('烧录前准备：已退电脑模式/关自动深睡');
+      return { ok: true, pcMode: before.pcMode };
+    } catch (error) {
+      return { ok: false, error: String(error?.message ?? error) };
+    }
+  }
+
   async suspendForFlash() {
     this.flashHold = true;
     this.appPortBeforeFlash = this.link.path || this.config.port || null;

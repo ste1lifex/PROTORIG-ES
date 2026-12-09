@@ -145,17 +145,26 @@ test('Windows 后端：BLFlashCommand 崩溃时 stage 不再是 error，归因 t
     "  - wrong port: -Port COMx (download mode shows as 'Bouffalo CDC DEMO')",
   ];
   let resumed = 0;
+  let suspended = 0;
   const service = new FlashService({
     panel: {
       stateForApi: () => ({ connected: true, port: 'COM8' }),
       resolveFlashTarget: async () => ({ mode: 'app', port: 'COM8' }),
-      suspendForFlash: async () => 'COM8',
+      suspendForFlash: async () => { suspended += 1; return 'COM8'; },
       resumeAfterFlash() { resumed += 1; },
     },
     logger: silent,
     scriptPath: fx.script,
     spawnFn: fakePowershell(lines, 0),
     platform: 'win32',
+    /* 进下载模式由插件自己做（download-mode.mjs）；这里只测 flash.ps1 阶段的归因 */
+    enterDownloadFn: async ({ appPort }) => ({
+      ok: true,
+      romPort: 'COM5',
+      reason: 'vid-349b-no-mi00',
+      attempts: 1,
+      transcript: [`probe(1): ${appPort} adminid=B2083D`, 'romport: COM5（vid-349b-no-mi00，第 1 次 reboot 后 800 ms）'],
+    }),
   });
   try {
     const started = await service.start(fx.bin, {});
@@ -163,12 +172,94 @@ test('Windows 后端：BLFlashCommand 崩溃时 stage 不再是 error，归因 t
     await service.job.finished;
     const view = service.view();
     assert.equal(view.ok, false);
+    assert.equal(suspended, 1, '进下载模式前必须让出串口');
     assert.equal(view.failureKind, 'tool-crash', '真因是烧录器崩溃，不是"没进下载模式"');
     assert.equal(view.stage, 'flash', '失败阶段要保留（以前一律 error）');
     assert.match(view.error, /exit=2/);
     assert.doesNotMatch(view.error, /board is not in download mode/);
     assert.equal(resumed, 1, '失败后恢复面板链路');
     assert.ok(view.logTail.includes('PermissionError'), 'logTail 保留最后几行原始输出');
+  } finally {
+    fs.rmSync(fx.dir, { recursive: true, force: true });
+  }
+});
+
+test('Windows 后端：flash.ps1 只吃 -Port（进下载模式已由插件完成，不再 -AppPort）', async () => {
+  const fx = tmpWindowsFixture();
+  const seen = [];
+  const spawnFn = (command, args, options) => {
+    seen.push({ command, args });
+    const child = new EventEmitter();
+    child.pid = process.pid;
+    child.unref = () => {};
+    child.kill = () => {};
+    setTimeout(() => {
+      fs.appendFileSync(options.logFile, 'romport: COM5\r\n[2/3] Flashing to COM5 ...\r\nFLASH OK\r\n');
+    }, 5);
+    return child;
+  };
+  const service = new FlashService({
+    panel: {
+      stateForApi: () => ({ connected: true, port: 'COM8' }),
+      resolveFlashTarget: async () => ({ mode: 'app', port: 'COM8' }),
+      readyForFlash: async () => ({ ok: true }),
+      suspendForFlash: async () => 'COM8',
+      resumeAfterFlash() {},
+    },
+    logger: silent,
+    scriptPath: fx.script,
+    spawnFn,
+    platform: 'win32',
+    enterDownloadFn: async ({ appPort }) => ({
+      ok: true, romPort: 'COM5', reason: 'vid-349b-no-mi00', attempts: 1, transcript: [`probe(1): ${appPort} adminid=B2083D`],
+    }),
+  });
+  try {
+    await service.start(fx.bin, {});
+    await service.job.finished;
+    assert.equal(service.view().ok, true);
+    assert.equal(seen.length, 1);
+    const args = seen[0].args;
+    assert.ok(args.includes('-Port'), '必须显式给 ROM 口');
+    assert.equal(args[args.indexOf('-Port') + 1], 'COM5');
+    assert.ok(!args.includes('-AppPort'), '不再把 reboot 交给 flash.ps1');
+  } finally {
+    fs.rmSync(fx.dir, { recursive: true, force: true });
+  }
+});
+
+test('Windows 后端：进下载模式失败 → no-rom-port，一个字节都不写、不跑 flash.ps1', async () => {
+  const fx = tmpWindowsFixture();
+  let spawned = 0;
+  const service = new FlashService({
+    panel: {
+      stateForApi: () => ({ connected: true, port: 'COM8' }),
+      resolveFlashTarget: async () => ({ mode: 'app', port: 'COM8' }),
+      suspendForFlash: async () => 'COM8',
+      resumeAfterFlash() {},
+    },
+    logger: silent,
+    scriptPath: fx.script,
+    spawnFn: () => { spawned += 1; throw new Error('不该跑 flash.ps1'); },
+    platform: 'win32',
+    enterDownloadFn: async () => ({
+      ok: false,
+      romPort: '',
+      failureKind: 'no-rom-port',
+      error: 'reboot uart 发了 3 次，ROM 下载口始终没出现（每次等 9 s）。\n手工进下载模式：按住 SW3(BOOT) → 点一下 SW1(RST) → 松开 SW3',
+      transcript: ['probe(1): COM8 adminid=B2083D', 'reboot(1): → COM8 已发送', 'wait-rom(1): 9 s 内没有 ROM 口（ports: COM8:app）'],
+    }),
+  });
+  try {
+    await service.start(fx.bin, {});
+    await service.job.finished;
+    const view = service.view();
+    assert.equal(view.ok, false);
+    assert.equal(view.failureKind, 'no-rom-port');
+    assert.equal(view.stage, 'wait-rom');
+    assert.match(view.error, /SW3/);
+    assert.ok(view.logTail.includes('probe(1)'), 'transcript 进 logTail');
+    assert.equal(spawned, 0, '没进下载模式就不该起烧录子进程');
   } finally {
     fs.rmSync(fx.dir, { recursive: true, force: true });
   }

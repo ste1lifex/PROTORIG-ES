@@ -54,11 +54,24 @@ function flashTool({ flash, firmware }) {
       items: { type: 'array', items: { type: 'string' } },
       backup: { type: 'string' },
       rollback: { type: 'string' },
+      /* 2026-12-04（0.4.25）：构建 / 烧后启动核对 / 备份降级 / 清单来源。
+       * output schema 是 additionalProperties:false + required 全量 —— 新增字段
+       * **必须同步 required**，否则整次调用被判 invalid output（之前踩过）。 */
+      buildLogTail: { type: 'string' },
+      bootVerified: { type: 'boolean' },
+      observedFw: { type: 'string' },
+      observedBuild: { type: 'string' },
+      expectedFw: { type: 'string' },
+      expectedBuild: { type: 'string' },
+      warning: { type: 'string' },
+      manifest: { type: 'string' },
     },
     required: [
       'ok', 'action', 'stage', 'failureKind', 'seconds', 'bin', 'sha8', 'size',
       'needsPowerCycle', 'romPort', 'error', 'logTail', 'board', 'version', 'verify',
       'suggest', 'items', 'backup', 'rollback',
+      'buildLogTail', 'bootVerified', 'observedFw', 'observedBuild', 'expectedFw', 'expectedBuild',
+      'warning', 'manifest',
     ],
   };
 
@@ -84,6 +97,14 @@ function flashTool({ flash, firmware }) {
     items: [],
     backup: '',
     rollback: '',
+    buildLogTail: '',
+    bootVerified: false,
+    observedFw: '',
+    observedBuild: '',
+    expectedFw: '',
+    expectedBuild: '',
+    warning: '',
+    manifest: '',
   });
 
   const fromFlash = (base, value, plan) => ({
@@ -104,6 +125,7 @@ function flashTool({ flash, firmware }) {
     verify: value.verify === true,
     suggest: String(value.suggestion ?? ''),
     backup: value.backup?.dir ? String(value.backup.dir) : '',
+    warning: String(value.warning ?? ''),
   });
 
   return {
@@ -111,8 +133,12 @@ function flashTool({ flash, firmware }) {
     description:
       'PROTORIG ES 固件烧录（BL616）。action=list 列清单与当前板型（v16/v17），不需要 confirm；'
       + 'action=install 按清单装（可给 version，默认最新）：先判板型拒绝跨板、再校验 sha256，'
-      + '烧前把 app(2 MiB)+media(452 KiB) 读出来备份，烧完回读比对 sha256，写后校验失败会自动回滚；'
-      + 'action=rollback 把最近一次备份写回；action=flash 烧本地构建的 bin（清单外的必须给 board）。'
+      + '烧前把清单里同板型的已知良好镜像备份到数据目录，烧完核对设备侧 SHA；'
+      + 'action=build 编固件再烧（build.ps1 → build/build_out，一次调用完成 build+flash）；'
+      + 'action=wait-boot 等拨 SW2 后回连并核对 fw/build；action=flash 烧本地 bin（清单外必须给 board）；'
+      + 'action=enter-download 只把板子送进 ROM 下载模式（不烧，返回 romPort）；action=rollback 写回最近一次备份。'
+      + '进下载模式由插件自己做（probe adminid → reboot uart 重试 → 按 USB 描述符认 ROM 口），'
+      + '**不需要先 protorig_conn pause**，也不要先手动 reboot。'
       + 'Windows 调 flash.ps1；macOS 调 BLFlashCommand-macos（两端同构）。'
       + '烧完必须由人手动拨动开关重启（SW2 ON→OFF→ON；拔 USB 不会断开电池供电），'
       + '软复位不会退出下载模式。Linux 没有后端，会直接拒绝。',
@@ -122,32 +148,39 @@ function flashTool({ flash, firmware }) {
       properties: {
         action: {
           type: 'string',
-          enum: ['list', 'install', 'rollback', 'flash'],
-          description: 'list / install / rollback / flash；不传时：给了 bin 就是 flash，否则 list。',
+          enum: ['list', 'install', 'build', 'flash', 'wait-boot', 'enter-download', 'rollback'],
+          description: 'list / install / build / flash / wait-boot / enter-download / rollback；'
+            + '不传时：给了 bin 就是 flash，否则 list。',
         },
         version: {
           type: 'string',
-          description: 'install 用的清单版本（如 1.7.0）；不传取该板型最新一条。',
+          description: 'install 用的清单版本（如 1.7.2）；不传取该板型最新一条。',
         },
         bin: { type: 'string', description: 'flash 用的 bin 绝对路径（本地构建 / 清单外的镜像）' },
         board: {
           type: 'string',
           enum: ['v16', 'v17'],
-          description: 'flash 清单外 bin 时的板型；插件会拿它核对设备自报板型，对不上就拒绝。',
+          description: 'flash 清单外 bin 时的板型；插件会拿它核对设备自报板型，对不上就拒绝。'
+            + 'build 不传时从设备推断。',
         },
         confirm: {
           type: 'boolean',
-          description: 'install/rollback/flash 必须显式 true 才会真的写 flash（防误触发）。',
+          description: 'install/build/rollback/flash/enter-download 必须显式 true 才动设备（防误触发）。',
         },
         backup: {
           type: 'boolean',
-          description: '烧前备份 app+media（默认 true）。只有确定不需要回滚时才关。',
+          description: '烧前备份已知良好镜像。flash 不传=auto（清单里没有这块板的镜像时警告+跳过）；'
+            + '传 true 严格（没有镜像就拒绝），传 false 跳过。',
         },
         romPort: {
           type: 'string',
           description: '可选：板子已经停在 ROM 下载模式时直接指定 ROM 串口（如 COM5）。',
         },
         baud: { type: 'number', enum: [1000000, 2000000, 3000000], description: 'ROM 烧录波特率，默认 2000000' },
+        waitSec: {
+          type: 'number',
+          description: 'wait-boot 的最长等待秒数（默认 120；拨 SW2 后通常几秒内回来）。',
+        },
       },
       required: [],
     },
@@ -155,13 +188,50 @@ function flashTool({ flash, firmware }) {
       schema: output,
       render(args, value) {
         const name = basename(value.bin) || basename(args?.bin);
+        /* logTail 是原始输出（结构化字段里一字不改），但渲染时滤掉 flash.ps1 /
+         * BLFlashCommand 那两条"没进下载模式 / 端口错"的通用猜测：真因已经由
+         * failureKind 归因，再把猜测摆给模型只会把 PermissionError 这类真因盖住。 */
+        const tail = String(value.logTail || '').split('\n')
+          .filter((line) => line.trim()
+            && !/Common causes:|board is not in download mode|wrong port: -Port/i.test(line))
+          .slice(-6)
+          .join('\n');
         if (value.action === 'list') {
           const lines = [
             `protorig_flash list · board=${value.board || '未知'} · ${value.version || '—'}`,
             ...value.items.map((line) => `- ${line}`),
           ];
+          if (value.manifest) lines.push(`清单：${value.manifest}`);
           if (value.error) lines.push(`! ${value.error}${value.suggest ? `：${value.suggest}` : ''}`);
           return asText(lines.join('\r\n'));
+        }
+        if (value.action === 'wait-boot') {
+          if (!value.ok) return asText(`protorig_flash wait-boot · 失败\r\n${value.error}`);
+          const fw = (value.observedFw || value.expectedFw)
+            ? `fw=${value.observedFw || '?'}${value.expectedFw ? `（烧入 ${value.expectedFw}）` : ''}` : '';
+          const build = value.observedBuild ? `build=${value.observedBuild}` : '';
+          const lines = [
+            `protorig_flash wait-boot · ${value.bootVerified ? 'fw/build 与烧入项一致' : '已回连，但和烧入项不一致'}`,
+            [fw, build, value.seconds ? `${value.seconds}s` : ''].filter(Boolean).join(' · '),
+          ].filter(Boolean);
+          if (!value.bootVerified) {
+            lines.push(`! 期望 fw=${value.expectedFw || '?'} build=${value.expectedBuild || '?'}：`
+              + '可能新镜像没起来，或烧完又被别的镜像覆盖');
+          }
+          if (value.suggest) lines.push(value.suggest);
+          return asText(lines.join('\r\n'));
+        }
+        if (value.action === 'enter-download') {
+          if (value.ok) {
+            return asText(
+              `protorig_flash enter-download OK · romPort=${value.romPort}\r\n`
+              + '板子停在 ROM 下载模式：下一步用 action=flash {bin, board, romPort} 直烧；用完必须拨 SW2 才回应用。',
+            );
+          }
+          return asText(
+            `protorig_flash enter-download FAILED · kind=${value.failureKind || 'unknown'}\r\n`
+            + `${value.error || 'unknown error'}${tail ? `\r\n--- log tail (raw) ---\r\n${tail}` : ''}`,
+          );
         }
         if (value.ok) {
           const bits = [
@@ -171,30 +241,25 @@ function flashTool({ flash, firmware }) {
             value.size ? `${value.size} B` : '',
             value.sha8 ? `sha ${value.sha8}` : '',
             value.seconds ? `${value.seconds}s` : '',
-            value.verify ? '回读校验通过' : '',
+            value.verify ? '设备侧 SHA 一致' : '',
+            value.buildLogTail ? '本次已编译' : '',
             value.backup ? `备份 ${basename(value.backup)}` : '',
           ].filter(Boolean);
           return asText(
             `${bits.join(' · ')}\r\n`
-            + '需要手动拨动开关重启：SW2 ON→OFF→ON（拔 USB 不会断开电池供电）。重启后插件会自动重连。',
+            + `${value.warning ? `! ${value.warning}\r\n` : ''}`
+            + '需要手动拨动开关重启：SW2 ON→OFF→ON（拔 USB 不会断开电池供电）。'
+            + '重启后可用 action=wait-boot 核对 fw/build。',
           );
         }
-        /* logTail 是原始输出（结构化字段里一字不改），但渲染时滤掉 flash.ps1 /
-         * BLFlashCommand 那两条"没进下载模式 / 端口错"的通用猜测：真因已经由
-         * failureKind 归因，再把猜测摆给模型只会把 PermissionError 这类真因盖住。
-         * 保留最后 6 行，足以看见崩溃栈/校验失败那一行。 */
-        const tail = String(value.logTail || '').split('\n')
-          .filter((line) => line.trim()
-            && !/Common causes:|board is not in download mode|wrong port: -Port/i.test(line))
-          .slice(-6)
-          .join('\n');
         const kind = value.failureKind ? ` · kind=${value.failureKind}` : '';
         return asText(
           `protorig_flash FAILED · action=${value.action} · stage=${value.stage}${kind}`
           + `${value.board ? ` · ${value.board} ${value.version}` : ''}${
-            value.verify === false && value.stage === 'verify' ? ' · 回读校验失败' : ''}\r\n`
+            value.verify === false && value.stage === 'verify' ? ' · 设备侧 SHA 不一致' : ''}\r\n`
           + `${value.error || 'unknown error'}`
           + `${value.suggest ? `\r\n建议：${value.suggest}` : ''}`
+          + `${value.warning ? `\r\n注意：${value.warning}` : ''}`
           + `${value.rollback ? `\r\n回滚：${value.rollback}` : ''}`
           + `${tail ? `\r\n--- log tail (raw) ---\r\n${tail}` : ''}`,
         );
@@ -205,6 +270,12 @@ function flashTool({ flash, firmware }) {
       const base = blank(action);
       const signal = exec?.signal;
       const baud = typeof args?.baud === 'number' ? args.baud : undefined;
+      /** 清单来源只显示文件名（界面不暴露本机绝对目录）。 */
+      const manifestLabel = (manifest) => {
+        if (!manifest?.path) return '';
+        const source = manifest.override ? `覆盖(${manifest.source})` : '包内默认';
+        return `${source} · ${basename(manifest.path)}`;
+      };
 
       if (action === 'list') {
         const info = await firmware.list();
@@ -217,8 +288,31 @@ function flashTool({ flash, firmware }) {
           board: String(info.device?.board ?? ''),
           version: String(info.recommended?.version ?? ''),
           items,
+          manifest: manifestLabel(info.manifest),
           error: String(info.error ?? ''),
           suggest: String(info.suggestion ?? ''),
+        };
+      }
+
+      /* wait-boot 不写 flash：只是等用户拨 SW2 后回连，因此不要 confirm。 */
+      if (action === 'wait-boot') {
+        const waitSec = Number.isFinite(args?.waitSec)
+          ? Math.min(600, Math.max(5, Number(args.waitSec)))
+          : 120;
+        const boot = await firmware.waitBoot({ timeoutMs: waitSec * 1000 });
+        return {
+          ...base,
+          ok: boot.ok === true,
+          stage: boot.ok ? 'booted' : 'wait-boot',
+          board: String(firmware.deviceInfo?.()?.board ?? ''),
+          bootVerified: boot.bootVerified === true,
+          observedFw: String(boot.observedFw ?? ''),
+          observedBuild: String(boot.observedBuild ?? ''),
+          expectedFw: String(boot.expectedFw ?? ''),
+          expectedBuild: String(boot.expectedBuild ?? ''),
+          seconds: Number.isFinite(boot.seconds) ? boot.seconds : 0,
+          error: String(boot.error ?? ''),
+          suggest: String(boot.note ?? ''),
         };
       }
 
@@ -229,6 +323,19 @@ function flashTool({ flash, firmware }) {
           stage: 'refused',
           error: '未确认：必须传 confirm:true（烧录中途被打断会让板子停在 ROM 模式）',
           suggest: action === 'list' ? '' : '先 action=list 看看清单与板型',
+        };
+      }
+
+      if (action === 'enter-download') {
+        const entered = await firmware.enterDownload({ signal });
+        return {
+          ...base,
+          ok: entered.ok === true,
+          stage: String(entered.stage ?? (entered.ok ? 'wait-rom' : 'error')),
+          failureKind: String(entered.failureKind ?? ''),
+          romPort: String(entered.romPort ?? ''),
+          error: String(entered.error ?? ''),
+          logTail: String((entered.transcript ?? []).join('\n')),
         };
       }
 
@@ -243,11 +350,40 @@ function flashTool({ flash, firmware }) {
         };
       }
 
+      if (action === 'build') {
+        const result = await firmware.buildAndFlash({
+          board: String(args?.board ?? ''),
+          baud,
+          backup: typeof args?.backup === 'boolean' ? args.backup : undefined,
+          wait: true,
+          signal,
+        });
+        const mapped = fromFlash(base, result, result.item
+          ? { item: result.item, device: result.device, itemPath: result.item?.file, size: result.size }
+          : null);
+        mapped.buildLogTail = String(result.buildLogTail ?? '');
+        if (result.build) {
+          mapped.size = Number.isFinite(result.build.size) ? result.build.size : mapped.size;
+          mapped.sha8 = String(result.build.sha256 ?? '').slice(0, 8).toUpperCase() || mapped.sha8;
+          mapped.seconds = mapped.seconds || (Number.isFinite(result.build.seconds) ? result.build.seconds : 0);
+        }
+        mapped.expectedFw = String(result.expectedVersion ?? mapped.version ?? '');
+        if (result.phase === 'build-failed') {
+          mapped.ok = false;
+          mapped.stage = 'build';
+          mapped.error = String(result.error ?? '固件编译失败');
+          mapped.suggest = String(result.suggestion ?? '');
+          mapped.logTail = String(result.logTail ?? '');
+        }
+        if (result.phase === 'refused') mapped.stage = 'refused';
+        return mapped;
+      }
+
       const result = action === 'install'
         ? await firmware.install({
           version: String(args?.version ?? ''),
           baud,
-          backup: args?.backup !== false,
+          backup: args?.backup === false ? false : true,
           wait: true,
           signal,
         })
@@ -255,7 +391,8 @@ function flashTool({ flash, firmware }) {
           bin: String(args?.bin ?? ''),
           board: String(args?.board ?? ''),
           baud,
-          backup: args?.backup !== false,
+          /* 不传 = auto：清单里没有这块板的镜像时警告+跳过，而不是把烧录挡死。 */
+          backup: typeof args?.backup === 'boolean' ? args.backup : undefined,
           wait: true,
           signal,
         });
@@ -263,6 +400,7 @@ function flashTool({ flash, firmware }) {
         ? { item: result.item, device: result.device, itemPath: result.item?.file, size: result.size }
         : null;
       const mapped = fromFlash(base, result, plan);
+      mapped.warning = String(result.warning ?? '');
       if (result.rollback?.attempted) {
         mapped.rollback = result.rollback.ok
           ? '已用烧前备份回滚'
@@ -986,7 +1124,7 @@ export function registerTools(ctx, { panel, flash, firmware, logger }) {
       disposers.push(sctx.tools.register(notifyTool({ panel })));
       disposers.push(sctx.tools.register(vibrateTool({ panel })));
       disposers.push(sctx.tools.register(screenshotTool({ panel })));
-      logger.info('agent 工具已注册：protorig_flash(list/install/rollback/flash) / protorig_face / protorig_panel / protorig_conn / protorig_state / protorig_notify / protorig_vibrate / protorig_screenshot');
+      logger.info('agent 工具已注册：protorig_flash(list/install/build/flash/wait-boot/enter-download/rollback) / protorig_face / protorig_panel / protorig_conn / protorig_state / protorig_notify / protorig_vibrate / protorig_screenshot');
     } catch (error) {
       logger.warn(`agent 工具注册失败：${error.message}`);
     }

@@ -22,6 +22,7 @@ import { spawn } from 'node:child_process';
 import os from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { osKind, osLabel } from './platform.mjs';
+import { enterDownloadMode, listSerialPorts, sendRebootOnPort } from './download-mode.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 /* 固件工程脚本候选（见文件头）：V1.6 主线 → 旧 firmware_m2 布局。 */
@@ -226,8 +227,10 @@ export function errorOfLine(line) {
  * 插件又把任何失败的 stage 一律改成 error —— 真因被那两条猜测盖住了。
  *
  * 这里只按"原始输出的最后若干行 + 退出码"归因（Windows/macOS 共用，导出给单测）：
+ *   no-shell-reply 串口在、`adminid` 没回执（命令没被 shell 收下；2026-12-04 起由
+ *                  download-mode.mjs 先探活，不再把这种情况算成"没进下载模式"）
+ *   no-rom-port    reboot uart 发出去了，但等不到 ROM 下载口（板子没进下载模式 / 端口被占）
  *   tool-crash    烧录工具/脚本自己崩了（非 0 退出，且没走到下载口，或输出里有崩溃特征）
- *   no-rom-port   等不到 ROM 下载口（板子没进下载模式 / 端口被占）
  *   verify-failed 已经写进去，但校验失败
  *   unknown       其它（保留原始 logTail，不再编造"端口错"之类的猜测）
  */
@@ -256,11 +259,20 @@ export function classifyFlashFailure({ lines = [], exitCode = null, error = '', 
   if (/调用方取消|超时|cancel|无法启动烧录/.test(raw)) {
     return { kind: 'unknown', stage: 'error', message: raw || '烧录失败（已取消）' };
   }
-  if (/No new port appeared|No ROM download port/i.test(text) && !sawRomPort) {
+  if (/No new port appeared|No ROM download port|ROM 下载口始终没出现|没找到 ROM 下载口/i.test(text) && !sawRomPort) {
     return {
       kind: 'no-rom-port',
       stage: 'wait-rom',
       message: `没找到 ROM 下载口${raw ? `：${raw}` : ''}（确认板子已进下载模式、只插了这一块，或用 romPort 指定端口）`,
+    };
+  }
+  /* 2026-12-04：串口在、但 shell 不回 adminid —— 与"口没出现"是两件事
+   * （电脑模式没退 / PDS15 深睡 / 口被别的程序占着），别混成一个结论。 */
+  if (/命令没被 shell 收下|no-shell-reply|没回 adminid/i.test(text) && !sawRomPort) {
+    return {
+      kind: 'no-shell-reply',
+      stage: 'reboot',
+      message: raw || '应用串口没有回执（命令没被 shell 收下）：确认已退出电脑模式、板子没进 PDS15 深睡，且串口没被别的程序占着',
     };
   }
   if (/(?:verify|校验|crc|sha256|hash)[^\n]{0,40}?(?:fail|mismatch|不一致|错误)|(?:fail|mismatch)[^\n]{0,40}?(?:verify|校验|crc)/i.test(text)) {
@@ -377,12 +389,31 @@ export async function preflightBin(bin, { scriptPath = DEFAULT_FLASH_SCRIPT } = 
  * MacFlashService；设置页两个平台都渲染烧录分组（client.js 按 platform.kind 切文案）。
  */
 export class FlashService {
-  constructor({ panel, logger, scriptPath = DEFAULT_FLASH_SCRIPT, spawnFn = spawn, platform = process.platform } = {}) {
+  constructor({
+    panel,
+    logger,
+    scriptPath = DEFAULT_FLASH_SCRIPT,
+    spawnFn = spawn,
+    platform = process.platform,
+    /* 进下载模式的三段 I/O 全部可注入（单测不碰真串口）：
+     *   enterDownloadFn  整体流程（probe → reboot 重试 → 认 ROM 口）
+     *   listPortsFn      端口枚举
+     *   probeShellFn     问 adminid（默认在 download-mode 内部实现）
+     *   sendRebootFn     发 reboot uart */
+    enterDownloadFn = enterDownloadMode,
+    listPortsFn = listSerialPorts,
+    probeShellFn = null,
+    sendRebootFn = sendRebootOnPort,
+  } = {}) {
     this.panel = panel;
     this.logger = logger;
     this.scriptPath = scriptPath;
     this.spawnFn = spawnFn;
     this.platform = platform;
+    this.enterDownloadFn = enterDownloadFn;
+    this.listPortsFn = listPortsFn;
+    this.probeShellFn = probeShellFn;
+    this.sendRebootFn = sendRebootFn;
     this.job = null;
     this.seq = 0;
   }
@@ -470,9 +501,11 @@ export class FlashService {
     const pre = await this.preflight(bin);
     if (!pre.ok) return { ok: false, error: pre.error, preflight: pre };
     let resolvedRomPort = romPort;
+    let appPort = '';
     if (!resolvedRomPort) {
       /* 不传 romPort：让面板判断当前是应用模式还是 ROM 下载模式。
-       * 应用口 → -AppPort（脚本自己 reboot uart）；ROM 口 → -Port 直烧。
+       * 应用口 → 插件自己 reboot uart 进下载模式（2026-12-04 起不再交给 flash.ps1 的
+       *          -AppPort：它会空等 25 s，且只按"新 COM 名"认口）；ROM 口 → -Port 直烧。
        * 全新区板子停在下载模式时不需要用户先知道 COM 号。 */
       const target = typeof this.panel?.resolveFlashTarget === 'function'
         ? await this.panel.resolveFlashTarget()
@@ -484,6 +517,7 @@ export class FlashService {
         })();
       if (target?.mode === 'app' && target.port) {
         this.appPort = target.port;
+        appPort = target.port;
       } else if (target?.mode === 'rom' && target.port) {
         resolvedRomPort = target.port;
       } else {
@@ -502,6 +536,10 @@ export class FlashService {
       size: pre.size,
       sha8: pre.sha8,
       romPort: resolvedRomPort,
+      /** 应用口（进下载模式前记下；日志/失败消息要用）。 */
+      appPort,
+      /** 进下载模式的过程（transcript/attempts/reason），失败时用于归因，见 #enterDownload。 */
+      download: null,
       retry,
       /* 2026-12-03（W2 选型烧录）：烧后校验用 BLFlashCommand 自己的设备侧 SHA
        * （同一次 ROM 会话里完成）。烧前备份**不在这里做**：ROM 工具一次调用只能一个
@@ -535,6 +573,40 @@ export class FlashService {
   async recover(bin, { port = null, baud } = {}) {
     // 恢复模式没有“等应用出现”的必要，失败就立刻报错（重试只会多等一轮）
     return this.start(bin, { baud, romPort: port, retry: false });
+  }
+
+  /**
+   * 只把板子送进 ROM 下载模式（不烧）。给"先停下载模式，再决定烧什么"的场景，
+   * 以及 agent 想分两步（enter-download → flash {romPort}）时用。
+   */
+  async enterDownloadMode() {
+    if (!this.supported) {
+      return {
+        ok: false, stage: 'error', failureKind: '', romPort: '', error: windowsOnlyReason(this.platform), transcript: [],
+      };
+    }
+    if (this.job?.running) return { ok: false, stage: 'error', failureKind: '', romPort: '', error: 'flash-busy', transcript: [] };
+    if (!acquireLock({ pid: process.pid, at: Date.now(), action: 'enter-download' })) {
+      return { ok: false, stage: 'error', failureKind: '', romPort: '', error: '另一个烧录正在进行（锁被占用）', transcript: [] };
+    }
+    try {
+      const job = {
+        id: 'enter-download', romPort: '', appPort: '', stage: 'reboot', failureKind: '', error: '', logTail: [], download: null,
+      };
+      this.appPort = null;
+      const romPort = await this.#enterDownload(job);
+      return {
+        ok: Boolean(romPort),
+        stage: job.stage,
+        failureKind: job.failureKind,
+        error: job.error,
+        romPort: romPort || '',
+        transcript: job.logTail,
+        download: job.download,
+      };
+    } finally {
+      releaseLock();
+    }
   }
 
   /** 启动并等待结束（给 agent 工具用）。 */
@@ -580,6 +652,94 @@ export class FlashService {
     }
   }
 
+  /** 往 job.logTail 追加一行（与 flash.ps1 输出共用同一个尾巴；render 只取最后几行）。 */
+  #pushLog(job, line) {
+    const text = String(line ?? '').trim();
+    if (!text) return;
+    job.logTail.push(text);
+    if (job.logTail.length > LOG_TAIL_LINES) job.logTail.shift();
+  }
+
+  /**
+   * 让板子进 ROM 下载模式，返回 ROM 口；失败返回 ''（job.failureKind / error / stage 已写好）。
+   *
+   * 2026-12-04 真机：原来把这件事交给 `flash.ps1 -AppPort` —— 它发完 reboot uart 只等
+   * "新出现的 COM 名"，一次没生效就空等 25 s 报 "No new port appeared"，而板子其实还停在
+   * 应用口回 adminid。现在插件自己 probe（确认 shell 活着）→ reboot（最多 3 次）→
+   * 按 USB 描述符认 ROM 口（download-mode.mjs，两端共用）。
+   */
+  async #enterDownload(job) {
+    if (job.romPort) {
+      /* 板子已经停在下载模式（或上一次尝试已经进来了）：只需让开串口，
+       * 否则 BLFlashCommand 打开即 Access denied。 */
+      try {
+        await this.panel?.suspendForFlash?.();
+      } catch {
+        /* 让口失败就交给后面的工具报错 */
+      }
+      job.stage = 'wait-rom';
+      return job.romPort;
+    }
+    /* 让口之前先退电脑模式 + 关自动深睡：电脑模式下 CDC RX 会被二进制帧吃掉、
+     * 屏灭后 PDS15 会把 USB 整个带走（2026-12-03 台架就是被这条卡住的）。 */
+    try {
+      await this.panel?.readyForFlash?.();
+    } catch {
+      /* 拿不到回执也照旧让口，probe 会给出真实结论 */
+    }
+    /* 必须每次都 suspend：start() 可能已经把 appPort 缓存成 COM8，
+     * 若因为 this.appPort 存在就跳过，插件会一直占着串口，探测/烧录都会 Access denied。 */
+    let suspended = '';
+    try {
+      suspended = (await this.panel?.suspendForFlash?.()) || '';
+    } catch {
+      suspended = '';
+    }
+    const appPort = suspended || this.appPort || job.appPort || '';
+    this.appPort = appPort;
+    job.appPort = appPort;
+    await sleep(150);
+    if (!appPort) {
+      job.failureKind = 'no-app-port';
+      job.stage = 'reboot';
+      job.error = '没有找到应用串口：请确认手表插着（或板子已在下载模式时显式传 romPort）';
+      this.#pushLog(job, 'enter-download: 没有应用口');
+      return '';
+    }
+    job.stage = 'reboot';
+    const entered = await this.enterDownloadFn({
+      appPort,
+      platform: this.platform,
+      listPortsFn: this.listPortsFn,
+      /* 传 undefined 才会用 download-mode 的默认实现（传 null 会被当成"没有实现"）。 */
+      probeShellFn: this.probeShellFn ?? undefined,
+      sendRebootFn: this.sendRebootFn,
+      logger: this.logger,
+      onStage: (next) => {
+        if (next) job.stage = next;
+      },
+    }).catch((error) => ({
+      ok: false, romPort: '', failureKind: 'unknown', error: `进下载模式异常：${error?.message ?? error}`, transcript: [],
+    }));
+    job.download = {
+      ok: entered.ok === true,
+      romPort: entered.romPort || '',
+      reason: entered.reason || '',
+      attempts: entered.attempts ?? 0,
+      failureKind: entered.failureKind || '',
+    };
+    for (const line of Array.isArray(entered.transcript) ? entered.transcript : []) this.#pushLog(job, line);
+    if (entered.ok && entered.romPort) {
+      job.romPort = entered.romPort;
+      return entered.romPort;
+    }
+    job.failureKind = entered.failureKind || 'no-rom-port';
+    job.stage = job.failureKind === 'no-shell-reply' ? 'reboot' : 'wait-rom';
+    job.error = entered.error || '没能进入 ROM 下载模式';
+    this.logger.warn(`进下载模式失败（${job.failureKind}）：${job.error}`);
+    return '';
+  }
+
   /** 烧一次（不重试）；返回是否成功，成败都写进 job。 */
   async #attempt(job, attempt) {
     ensureDataDir();
@@ -600,26 +760,17 @@ export class FlashService {
     ];
     /* 2026-12-03：-VerifyRead = 解析工具打印的设备侧 SHA（不回读，原因见 start()）。 */
     if (job.verifyRead) args.push('-VerifyRead');
-    if (job.romPort) {
-      /* 板子停在 ROM 口时插件也可能已经把它当手表连上了；不先关链路，BLFlashCommand 会 Access denied。 */
-      await this.panel?.suspendForFlash?.();
-      args.push('-Port', job.romPort);
-    } else {
-      /* 必须每次都 suspend：start() 可能已经把 appPort 缓存成 COM8，
-       * 若因为 this.appPort 存在就跳过，插件会一直占着串口，flash.ps1 打开即 Access denied。 */
-      const suspended = await this.panel.suspendForFlash();
-      const appPort = suspended || this.appPort;
-      this.appPort = appPort;
-      if (appPort) args.push('-AppPort', appPort);
-      await sleep(150);
+    const romPort = await this.#enterDownload(job);
+    if (!romPort) {
+      /* 进下载模式失败：已经在 #enterDownload 里写好 failureKind/error/stage，
+       * 一个字节都没写，别让 flash.ps1 的 "No new port appeared" 覆盖真因。 */
+      return false;
     }
+    args.push('-Port', romPort);
     const powershell = powershellPath(this.platform, process.env);
-    const commandLine = [powershell, ...args]
-      .map((part) => (/\s/.test(part) ? `"${part}"` : part))
-      .join(' ');
     this.logger.info(
-      `烧录开始（第 ${attempt} 次）：${path.basename(job.bin)} sha=${job.sha8} ` +
-        `${job.romPort ? `romPort=${job.romPort}` : `appPort=${this.appPort ?? '?'}`}`,
+      `烧录开始（第 ${attempt} 次）：${path.basename(job.bin)} sha=${job.sha8} romPort=${romPort}`
+      + (job.appPort ? `（应用口 ${job.appPort}）` : ''),
     );
 
     /* 为什么包一层 .cmd：Windows 上 detached 子进程拿不到父进程的 stdio，
@@ -725,12 +876,12 @@ export class FlashService {
       job.attempts = 0;
       let ok = await this.#attempt(job, ++job.attempts);
       if (!ok && job.retry && !/取消/.test(job.error ?? '')) {
-        // 失败一次自动重试：此时板子多半已在 ROM 模式，重试用纯 -Bin 让脚本自己找 ROM 口
+        /* 失败一次自动重试：此时板子多半已在 ROM 模式（或刚才只是握手/等口抖了一下），
+         * 重试直接按已找到的 romPort 直烧；还没进下载模式就重新走一遍 probe→reboot。 */
         this.logger.warn(`烧录失败（${job.error}），2 s 后自动重试一次`);
         job.error = null;
         job.failureKind = '';
-        job.stage = 'wait-rom';
-        // 恢复模式（romPort）保持原端口；应用模式重试则让脚本自己找 ROM 口
+        job.stage = job.romPort ? 'wait-rom' : 'reboot';
         if (!job.romPort) this.appPort = null;
         await sleep(2000);
         ok = await this.#attempt(job, ++job.attempts);
@@ -738,12 +889,16 @@ export class FlashService {
       if (!ok) {
         job.ok = false;
         /* 别再把失败阶段统一改成 error：阶段（wait-rom / flash / verify）本身就是线索。
-         * 真因按原始输出归因，见 classifyFlashFailure 的注释（2026-12-01 PermissionError）。 */
-        const failure = classifyFlashFailure({
-          lines: job.logTail,
-          error: job.error ?? '',
-          stage: job.stage,
-        });
+         * 真因按原始输出归因，见 classifyFlashFailure 的注释（2026-12-01 PermissionError）。
+         * 进下载模式那一步已经归因过（no-shell-reply / no-rom-port）就不要被脚本的
+         * "No new port appeared" 概括掉 —— 那是它看不到我们自己发的 reboot。 */
+        const failure = job.failureKind
+          ? { kind: job.failureKind, stage: job.stage, message: job.error ?? '' }
+          : classifyFlashFailure({
+            lines: job.logTail,
+            error: job.error ?? '',
+            stage: job.stage,
+          });
         job.failureKind = failure.kind;
         job.stage = failure.stage;
         job.error = failure.message;

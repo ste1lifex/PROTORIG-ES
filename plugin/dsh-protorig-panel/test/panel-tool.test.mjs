@@ -189,6 +189,27 @@ function stubFirmware(result = {}) {
     install: async () => ({ ...base, ...result }),
     installLocalBin: async () => ({ ...base, ...result }),
     rollback: async () => ({ ...base, ...result }),
+    /* 2026-12-04（0.4.25）：build / wait-boot / enter-download */
+    buildAndFlash: async () => ({
+      ...base,
+      ...result,
+      build: { bin: base.bin, size: base.size, sha256: 'a'.repeat(64), seconds: 12 },
+      expectedVersion: '1.7.2',
+      buildLogTail: 'BUILD OK',
+    }),
+    waitBoot: async () => ({
+      ok: true, connected: true, source: 'panel', bootVerified: true,
+      observedFw: '1.7.2', observedBuild: 'Dec  4 2026 07:49:26',
+      expectedFw: '1.7.2', expectedBuild: 'Dec  4 2026 07:49:26',
+      seconds: 3, error: '', note: '', adminId: 'B2083D',
+      ...result,
+    }),
+    enterDownload: async () => ({
+      ok: true, stage: 'wait-rom', failureKind: '', romPort: 'COM7', error: '',
+      transcript: ['probe(1): COM8 adminid=B2083D', 'romport: COM7'],
+      ...result,
+    }),
+    deviceInfo: () => ({ connected: true, board: 'v17' }),
   };
 }
 
@@ -232,6 +253,28 @@ function registerAll(panel, flash, firmware = stubFirmware()) {
   assert.equal(tools.length, 8, '八个 agent 工具都要注册');
   return tools;
 }
+
+test('protorig_flash 的每个动作都满足 output.schema（0.4.25 新增字段同步）', async () => {
+  const tool = registerAll(fullPanel(), stubFlash()).find((item) => item.name === 'protorig_flash');
+  const cases = [
+    { case: { action: 'list' } },
+    { case: { action: 'install', confirm: true } },
+    { case: { action: 'flash', bin: '/tmp/x.bin', board: 'v17', confirm: true } },
+    { case: { action: 'build', confirm: true } },
+    { case: { action: 'enter-download', confirm: true } },
+    { case: { action: 'wait-boot' } },
+    { case: { action: 'rollback', confirm: true } },
+    { case: { action: 'build', confirm: true }, result: { ok: false, phase: 'build-failed', error: '编译失败', logTail: 'make: ***' } },
+  ];
+  for (const item of cases) {
+    const tools = registerAll(fullPanel(), stubFlash(), stubFirmware(item.result ?? {}));
+    const flashTool = tools.find((entry) => entry.name === 'protorig_flash');
+    const out = await flashTool.execute(item.case);
+    assertOutputSchema(flashTool, out, `protorig_flash ${item.case.action}`);
+  }
+  assert.ok(tool.output.schema.required.includes('bootVerified'), 'bootVerified 必须在 required 里');
+  assert.ok(tool.output.schema.required.includes('warning'), 'warning 必须在 required 里');
+});
 
 test('所有工具的输出都落在各自 output.schema 里（A 类 bug 的通用闸门）', async () => {
   const panel = fullPanel();

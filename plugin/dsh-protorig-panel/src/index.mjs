@@ -68,8 +68,14 @@ export function apply(ctx, rawConfig = {}) {
     ? new MacFlashService({ panel: host, logger })
     : new FlashService({ panel: host, logger });
   /* 选型烧录（2026-12-03）：清单/板型门禁/烧前备份/回读校验/回滚。
-   * 平台后端还是上面那一个 flash，FirmwareService 只做编排 —— 两端同构靠共用这一层。 */
-  const firmware = new FirmwareService({ panel: host, flash, logger });
+   * 平台后端还是上面那一个 flash，FirmwareService 只做编排 —— 两端同构靠共用这一层。
+   * 2026-12-04：把规范化配置传进去（flash.manifestPath / flash.firmwareDir 运行时现读），
+   * 这样开发期清单覆盖（PROTORIG_MANIFEST）不用重启宿主、也不用往 node_modules 手抄。 */
+  const firmware = new FirmwareService({ panel: host, flash, logger, config });
+  const manifestSource = firmware.manifestSource();
+  logger.info(
+    `固件清单：${manifestSource.override ? `覆盖(${manifestSource.source})` : '包内默认'} ${manifestSource.path}`,
+  );
   registerTools(ctx, { panel: host, flash, firmware, logger });
   registerRoutes(ctx, { panel: host, flash, firmware, logger, balance });
 

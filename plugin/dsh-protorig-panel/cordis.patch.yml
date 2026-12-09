@@ -13,3 +13,8 @@
         autoEnter: true
         # 2 fps 足够（v4 只有时间/会话/三环会变），省宿主 CPU
         fps: 2
+        # 开发期固件清单覆盖（2026-12-04，0.4.25）：公开包默认清单只带 1.6 线。
+        # V1.7 工作区要看到 v17 1.7.2，就把它指到 <仓库>/plugin/dsh-protorig-panel/firmware-manifest.dev.json
+        # （本机绝对路径不要写进仓库；也可以用环境变量 PROTORIG_MANIFEST，优先级更高）。
+        # flash:
+        #   manifestPath: ''

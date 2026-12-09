@@ -1,15 +1,12 @@
 # dsh-protorig-panel
 
-dsh-protorig-panel 将 PROTORIG ES 用作 480×480 副屏和遥控器。USB 由电脑渲染画面并接收手表触摸，BLE 由手表显示电脑指标和交互卡片。本仓库中的插件版本为 **0.4.23**。
+dsh-protorig-panel 将 PROTORIG ES 用作 480×480 副屏和遥控器。USB 由电脑渲染画面并接收手表触摸，BLE 由手表显示电脑指标和交互卡片。本仓库中的插件版本为 **0.4.25**（公网 npm 上一个公开版是 **0.4.24**，0.4.25 待发布）。
 
 设置页支持设备绑定、显示参数、审批与问答、图片表盘安装、默认表盘下半区换图，以及 Windows/macOS 烧录。
 
-> ⚠️ **升级后必须重启 DSH 宿主**：本插件注册了 agent 工具、带客户端 bundle，并依赖原生模块（serialport / noble / canvas），
-> 宿主无法热替换，更新完成后要重启 DSH 才会真正加载新版本。
->
-> 更新弹窗如果报错，先别认定没升级：Windows 上宿主占用 `@serialport/bindings-cpp`，pnpm 替换它会报 `EPERM`；
-> DSH 失败时只回滚 `package.json` / `pnpm-lock.yaml`，**不回滚 `node_modules`**，于是可能出现"报错但文件已是新版本"。
-> 重启后按[升级](#升级)一节核对版本；最稳的做法是**退出 DSH 再升级**。
+在 V1.7 手表（固件 1.7.3）上已验证 USB 像素透传、纯 BLE 连接和两条链路各自的断开重连。V1.6 真机、USB 与 BLE 自动切换、长时间连接和此次版本的真机烧录仍待验收。
+
+日常升级在 DSH 插件管理器/设置页里点「更新」，装完按提示**重启宿主**即可；依赖没有变化时不需要退出 DSH（2026-12-09 实测 0.4.24 → 0.4.25）。开发期用 `link:` / 本地 tarball 的 profile、或新版本改动了原生依赖时，才需要先退出 DSH，见[升级](#升级)。
 
 ## 平台支持
 
@@ -55,15 +52,13 @@ eFuse chip ID 算出。实现见固件 `services/svc_device_id.c`。
 
 ## 安装
 
-### 从 npm 安装（公网）
-
-插件已发布到公网 npm（当前 **0.4.23**）：
+### 从 npm 安装公开版
 
 ```bash
-npm i -g dsh-protorig-panel@0.4.23
-# 或装进 DSH profile
-dsh plugin --profile <name> add dsh-protorig-panel@0.4.23 --allow-build=@serialport/bindings-cpp
+dsh plugin --profile <name> add dsh-protorig-panel@0.4.24 --save-exact
 ```
+
+0.4.25 试验版使用本地 tarball 安装。安装前退出要更新的宿主。
 
 ### macOS 上用 DSH 自带的 pnpm
 
@@ -73,7 +68,7 @@ dsh plugin --profile <name> add dsh-protorig-panel@0.4.23 --allow-build=@serialp
 cd plugin/dsh-protorig-panel
 ./tools/pnpm-dsh.sh install --frozen-lockfile   # 首次 / 锁文件变更后
 ./tools/pnpm-dsh.sh test                        # 运行插件测试
-./tools/pnpm-dsh.sh pack                        # → dsh-protorig-panel-0.4.23.tgz
+./tools/pnpm-dsh.sh pack                        # → dsh-protorig-panel-0.4.25.tgz
 ```
 
 - 构建脚本白名单在 `pnpm-workspace.yaml` 的 `allowBuilds`（pnpm 11 起不再读
@@ -90,8 +85,17 @@ cd plugin/dsh-protorig-panel
 cd plugin/dsh-protorig-panel
 npm ci                            # 或 npm install
 npm test
-npm pack                          # → dsh-protorig-panel-0.4.23.tgz
+npm pack                          # → dsh-protorig-panel-0.4.25.tgz
 ```
+
+### 在隔离 profile 调试源码
+
+只在隔离的开发 profile 使用源码链接。暂停该宿主后，使用专用 `DSH_HOME` 安装 `link:` 依赖，
+让 profile 清单和实际目录记录一致。改动插件源码后重启开发宿主。
+
+安装版的日常 `desktop` profile 使用打包后的 tarball。Windows 上原位替换现有的源码链接
+可能影响链接指向的工作区，因此先换到隔离目录预装，再退出宿主并切换。V1.7 手表所需的
+`flash.manifestPath` 指向工作区的 `firmware-manifest.dev.json`，它可以和 tarball 安装独立使用。
 
 ### 装进 DSH profile / 插件管理器
 
@@ -104,7 +108,7 @@ npm pack                          # → dsh-protorig-panel-0.4.23.tgz
 > 非交互安装（CLI）时可以直接放行，等价于批准：
 >
 > ```bash
-> dsh plugin --profile <name> add ./dsh-protorig-panel-0.4.23.tgz \
+> dsh plugin --profile <name> add ./dsh-protorig-panel-0.4.25.tgz \
 >   --allow-build=@serialport/bindings-cpp
 > ```
 
@@ -119,42 +123,36 @@ npm_config_store_dir="<dsh-portable-dir>/store" \
 # 装完重启 DSH 宿主（插件在宿主进程内加载）
 ```
 
-也可以用 DSH 的插件管理器装 tarball 路径（`plugin add ./dsh-protorig-panel-0.4.23.tgz`）。
+退出目标宿主后，可以用 DSH 插件命令安装本地 tarball。
 插件靠 `package.json` 的 `dsh.bundle.patch → cordis.patch.yml` 被加载；
 `plugin add` 会把 bundle 追加到 profile 的 `dsh.profile.bundles`。
 
 ### 升级
 
-插件在宿主里注册了 agent 工具、带客户端 bundle，并依赖原生模块（serialport / noble / canvas），**DSH 无法热替换**，
-所以升级要完整走三步，少一步就会表现为"升级没生效"：
+日常升级和别的 DSH 插件一样：插件管理器里点「更新」→ 宿主提示重启 → 重启 DSH。插件注册了 agent 工具、
+客户端 bundle 和原生模块，装完不重启还是旧代码；但**装的过程不需要退出宿主**。
 
-1. **停旧版并移除**：插件管理器先卸载旧版本、停掉插件（释放串口 / BLE 会话）；
-2. **装新版**：pnpm 安装目标版本；
-3. **重启 DSH**：宿主重新加载后新版本才生效。
+2026-12-09 在 Windows 宿主运行中实测过三条路径：
+- 公开 0.4.24（npm）→ 0.4.25（依赖集合不变）：`pnpm add` 成功，宿主提示重启；
+- 本地 tarball 装的 0.4.25 → npm 0.4.25：成功；
+- 本地 tarball 0.4.25 → 本地 tarball（版本号 +1）：成功。
 
-**报错也可能已经装上了**：DSH 在安装失败时只恢复 `package.json` 和 `pnpm-lock.yaml`，**不恢复 `node_modules`**。
-Windows 上如果宿主正占用 `@serialport/bindings-cpp`，pnpm 替换它会报 `EPERM`，于是可能弹"更新失败"，但包文件其实已经换成新版本。
-重启后先核对两处版本是否一致，不一致就是卡在半更新状态：
+前提是**新版本不改变依赖解析**。如果新版本改了原生依赖（`serialport` / `@napi-rs/canvas` / `@stoprocent/noble`），
+更新会替换宿主已经映射的 `.node`，Windows 上会报 `EPERM`；这种情况先退出 DSH 再装一次，之后恢复普通更新。
 
-```bash
-# 在 DSH profile 目录（Windows 默认 ~/.dsh/profiles/desktop；用 DSH 自带 pnpm 或系统 pnpm）
-node -p "require('./node_modules/dsh-protorig-panel/package.json').version"
-# 与 profile 的 package.json 里记的版本对比：
-#   不一致 → pnpm install --frozen-lockfile  回到锁文件版本，再按下面顺序重装
-#   一致   → 正常
-```
+两类 profile 仍然要退出 DSH 手工处理一次：
+1. 开发期用 `link:` junction 装的（`node_modules/dsh-protorig-panel` 是链接）——先换成 npm 版本；
+2. 之前更新失败留下的半更新状态（清单和 `node_modules` 版本不一致）。
 
-**最稳的升级顺序**（任何一步失败都不会留下半更新状态）：
+处理时保留 `package.json`、`pnpm-lock.yaml` 和整份 `node_modules` 作回退备份：
+先退出 DSH，在 profile 目录跑 `pnpm install --frozen-lockfile` 收敛，再按[安装](#安装)重装目标版本，
+启动后核对设置页 / `/api/dsh-protorig-panel/state` 的 `pluginVersion`。
 
-```bash
-# 1) 退出 DSH 桌面端
-# 2) 在 profile 目录安装目标版本
-pnpm add dsh-protorig-panel@<version>
-# 3) 重新打开 DSH
-```
+> 出错时先别反复点「更新」：DSH 失败只回滚 `package.json` / `pnpm-lock.yaml`，不回滚 `node_modules`，
+> 可能出现"报错但文件已是新版本"。先核对两处版本，再决定是重启还是回退。
 
-> 插件管理器里"添加插件"对已安装的同名包只会返回「该插件已安装。如需升级，请卸载后重新安装」；
-> 升级请走列表里的「更新」，或先卸载再安装。
+开发工作区里的 `upgrade-lab.mjs`（公开仓库不含 `local/`）是开发期的分代预装/启动校验工具（独立 profile，失败可回退），
+它不替代 DSH 内置的插件管理器。
 
 ### 依赖与编译（发行版：只有 npm 依赖 + 包内资源）
 
@@ -213,8 +211,11 @@ pnpm add dsh-protorig-panel@<version>
 | `src/log-file.mjs` | 可选落盘日志（`logFile`，开发副本用） |
 | `src/client.js` | 设置页（浏览器半边）：概览/显示/提醒与审批/表盘/连接/设备/高级 七个分组；开关统一为拨动开关 |
 | `design/dsh_panel_v4/` | 随包分发的面板布局和样式参数 |
-| `src/flash.mjs` | 烧录（**Windows 后端**）：预检 sha256 + 调 `flash.ps1`。使用 `firmware/lvgl_test/flash.ps1`，可用 `PROTORIG_FLASH_SCRIPT` 指定脚本路径 |
-| `src/flash-mac.mjs` | 烧录（**macOS 后端**）：serialport 发 `reboot uart` → 等 ROM 口 → `BLFlashCommand-macos --config` |
+| `src/flash.mjs` | 烧录（**Windows 后端**）：预检 sha256 + 进下载模式 + 调 `flash.ps1 -Port`。使用 `firmware/lvgl_test/flash.ps1`，可用 `PROTORIG_FLASH_SCRIPT` 指定脚本路径 |
+| `src/flash-mac.mjs` | 烧录（**macOS 后端**）：进下载模式（与 Windows 共用 `download-mode.mjs`）→ `BLFlashCommand-macos --config` |
+| `src/download-mode.mjs` | 进 ROM 下载模式（两端共用）：`adminid` 探活 → `reboot uart` 重试 → 按 USB 描述符认 ROM 口（`VID 349B` 且无 `MI_00`）；失败区分 `no-shell-reply` / `no-rom-port` 并给 SW3+SW1 手工步骤 |
+| `src/firmware.mjs` / `src/firmware-service.mjs` | 固件清单（板型门禁 / sha256 / 烧前备份 / 回滚）+ 编排层（清单覆盖、本地 bin、build、wait-boot） |
+| `src/firmware-build.mjs` | 构建固件（Windows `build.ps1` / macOS `build-mac.sh`），`TEMP`/`TMP` 指到插件数据目录 |
 | `src/face-pack.mjs` | 图片表盘打包：PNG → cover 480×480 → 256 色（中位切分 + Floyd–Steinberg）→ PFI（256 B header + 1024 B palette + 230,400 B 索引，双 zlib CRC32）；另出 480×480 预览 PNG。**同时提供通用 I8 编码原语**（`decodeToCanvasSized` / `packI8Blob`）给下半区面板复用 |
 | `src/face-panel.mjs` | 默认表盘下半区：cover 480×232 → 套内置图的羽化 mask（含上边缘）→ 256 色 → I8 112,384 B；`facepanel begin/w/end/clear` 命令序列、状态行解析、契约校验 |
 | `src/face-ids.mjs` | 固件表盘 id（0 默认 / 3 图片）：服务、工具和设置页共用 |
@@ -255,6 +256,8 @@ pnpm add dsh-protorig-panel@<version>
 | `ble.name` / `address` | `PROTORIG ES` / `''` | 广播名前缀（绑定后自动拼 `PROTORIG ES <ADMIN>`）/ 上次直连地址（本机句柄，不跨平台） |
 | `balance.enabled` / `intervalSec` | `true` / `60` | 余额开关与刷新间隔：优先读 DSH 登录账号（`deepseekAccount.getBalance`，与设置页「账号与余额」同源）；账号不可用时回退 `/user/balance` + `DEEPSEEK_API_KEY`（失败不造数） |
 | `flash.bin` / `flash.baud` | `''` / `2000000` | 烧录 bin 与 ROM 波特率 |
+| `flash.manifestPath` | `''` | 固件清单覆盖（运行时现读）：空 = 包内 `firmware-manifest.json`（只带 1.6 线）。V1.7 工作区填 `firmware-manifest.dev.json` 才看得到 v17；`PROTORIG_MANIFEST` 环境变量优先级更高 |
+| `flash.firmwareDir` | `''` | 固件工程目录（`action=build` 用）：空 = `PROTORIG_FIRMWARE_DIR` → 仓库 `firmware/lvgl_test` |
 | `debug` / `logFile` | `false` / `''` | 调试日志 / 落盘日志（开发副本用） |
 
 > 数据目录：`<DATA_DIR>` = `PROTORIG_DATA_DIR` 或 `~/protorig-panel`（Windows 上是
@@ -411,40 +414,93 @@ USB 不在（`link.state.connected === false` 持续 >2.5 s）→ 用 `@stoproce
 
 ## 烧录
 
-两端各有一个后端，对外接口一致（`supported / preflight / start / view / abort`）：
+两端各有一个后端，对外接口一致（`supported / preflight / start / view / abort / enterDownloadMode`）：
 
 | 平台 | 后端 | 链路 |
 |---|---|---|
-| Windows | `src/flash.mjs` | `flash.ps1` + `BLFlashCommand.exe`（脚本路径 `PROTORIG_FLASH_SCRIPT` 覆盖；V1.6 固件工程在 `firmware/lvgl_test/`） |
-| macOS | `src/flash-mac.mjs` | serialport 发 `reboot uart` → 等新 `/dev/cu.usbmodem*` → `BLFlashCommand-macos --interface=uart … --config=<build/flash_prog_cfg.ini>`（**需要 Rosetta 2 + 本机已编译固件**，见 `firmware/README.md` 与 macOS 构建脚本） |
+| Windows | `src/flash.mjs` | `flash.ps1` + `BLFlashCommand.exe`（脚本路径 `PROTORIG_FLASH_SCRIPT` 覆盖；V1.6 固件工程在 `firmware/lvgl_test/`）。**进下载模式由插件自己做**，脚本只用 `-Port` 写 flash |
+| macOS | `src/flash-mac.mjs` | `BLFlashCommand-macos --interface=uart … --config=<build/flash_prog_cfg.ini>`（**需要 Rosetta 2 + 本机已编译固件**，见 `firmware/README.md` 与 macOS 构建脚本） |
 
-共同流程：
+共同流程（0.4.25 起两端完全同构）：
 
 1. 预检：文件存在、非空、`.bin`、大小、sha256 前 8 位；macOS 额外检查编译产物/工具/Rosetta；
-2. 暂停面板（关串口、停 BLE、挂起 USB 重连）；
-3. `reboot uart` → 等 ROM 下载口 → **烧前备份** → 写 flash（boot2 + partition + 应用）→ 校验 → **烧后回读**；
-4. 成功后保持 `flashHold`：板子停在 ROM 下载模式，**必须手动拨动开关重启（SW2 ON→OFF→ON；拔 USB 不会断开电池供电）**；
-   重启后插件识别原应用口自动重连、重新握手、整屏重发。
+2. 让口之前先退电脑模式 + 关自动深睡（`pcmode 0` / `pds 0`，拿不到回执也继续）；
+3. 暂停面板（关串口、停 BLE、挂起 USB 重连）；
+4. **进 ROM 下载模式**（插件自己做，见下节）；
+5. **烧前备份** → 写 flash（boot2 + partition + 应用）→ 解析设备侧 SHA 做烧后校验；
+6. 成功后保持 `flashHold`：板子停在 ROM 下载模式，**必须手动拨动开关重启（SW2 ON→OFF→ON；拔 USB 不会断开电池供电）**；
+   重启后插件识别原应用口自动重连、重新握手、整屏重发；`action=wait-boot` 会等它回来并核对 fw/build。
 
-### 选型烧录（2026-12-03 起，0.4.24）
+> **烧录不需要先 `protorig_conn pause`**：烧录服务自己会 `readyForFlash` + `suspendForFlash`。
+> `pause` 只给外部 CLI / `ble-e2e` / 串口助手 / 自定义脚本让口用。
 
-固件 `adminid` 会报板型：`board=v17 imu=lis2dw12 fw=1.7.0 …`（1.6 线固件没有 `board=`，
+### 进下载模式（2026-12-04 起，0.4.25）
+
+原来 Windows 侧把"reboot uart → 等新 COM 口"整件事交给 `flash.ps1 -AppPort`。2026-12-04 真机空等
+25 s 报 `No new port appeared`，而板子其实还停在应用口回 `adminid`；隔一分钟手动再发一次
+`reboot uart`，ROM 口（COM7）立刻出现 —— 说明是"一次没成功"，不是"板子不支持"。
+现在这一步由插件自己掌握（`src/download-mode.mjs`，Windows/macOS 共用）：
+
+1. **probe**：在应用口发 `adminid`，最多 2 次、每次 3 s；**没回执就不发 reboot uart**
+   （归因 `no-shell-reply`：命令没被 shell 收下 —— 电脑模式没退 / 板子进了 PDS15 深睡 / 口被别的程序占着）；
+2. **reboot uart**：最多 3 次、间隔 1.8 s；每次发完都重新枚举端口（每次等 9 s）；
+3. **认 ROM 口**：Bouffalo `VID 349B` 且**不带 `MI_00`**（应用口带 `MI_00`）；
+   或"应用口消失 + 剩下的唯一手表口"（macOS 没有 pnpId 可用）；macOS 重新枚举后路径不变时，
+   要求"先看到它消失过、又回来"；
+4. 仍失败 → `failureKind=no-rom-port`，消息里给唯一可用的手工步骤
+   **按住 SW3(BOOT) → 点一下 SW1(RST) → 松开 SW3**（SW2 是电源开关，拨它只会重启、清不掉下载模式），
+   并附最后一次串口记录（进 `logTail`/`transcript`）。
+
+失败归因分成两件事，别再混成一个结论：
+
+| `failureKind` | 含义 | 下一步 |
+|---|---|---|
+| `no-shell-reply` | 串口在、`adminid` 没回执：**命令没被 shell 收下** | 退出电脑模式 / 别让板子睡（`pds 0`）、关掉占用该串口的程序 |
+| `no-rom-port` | reboot uart 发了，但**ROM 口始终没出现** | 按 SW3+SW1 手动进下载模式，再用 `romPort` 直烧 |
+| `tool-crash` | 烧录工具/脚本自己崩了（有 ROM 口） | 看 `logTail` 最后几行（权限/环境问题） |
+| `verify-failed` | 写进去了，设备侧 SHA 对不上 | 用烧前备份回滚（`action=rollback`） |
+
+`action=enter-download {confirm:true}` 只做"进下载模式"（不烧），返回 `romPort` + transcript；
+之后可以用 `action=flash {bin, board, romPort}` 直烧，或让板子停在那儿。
+
+### 选型烧录（2026-12-03 起；0.4.25 加清单覆盖 / 备份降级 / 构建 / 烧后核对）
+
+固件 `adminid` 会报板型：`board=v17 imu=lis2dw12 fw=1.7.3 …`（1.6 线固件没有 `board=`，
 按 `fw=1.6.x` 推断为 V1.6）。插件据此拒绝**跨板烧录**——1.6 与 1.7 的 RTC 驱动不同
 （SD3010 vs YSN8111，同地址 0x32、寄存器表完全不同），混烧的现象是"时间/闹钟乱跳"，
 不是板坏，事后很难归因。
 
 清单 `firmware-manifest.json` + `firmware/*.bin` 随包发布（`board / version / file / sha256`）：
 
-- **公开 npm 包只带 1.6 线固件**（V1.7 尚未公开发布，1.7 固件不进公开仓）；
-  V1.7 工作区的插件副本带 v16 + v17 两条；
+- **公开 npm 包只带 1.6 线固件**（V1.7 尚未公开发布，v17 的 bin 与开发清单都不进公开包，
+  `package.json` 的 `files` 只匹配 `firmware/protorig_v16_*.bin`，`npm run check:release` 会校验）；
+- **开发期清单覆盖**（0.4.25，P0-2）：V1.7 工作区用 `firmware-manifest.dev.json`（v16 + v17），
+  指向它即可看到 v17，**不用再往 `node_modules/dsh-protorig-panel` 手抄清单和 bin**：
+  ```powershell
+  # 方式一：环境变量（宿主重启后生效）
+  $env:PROTORIG_MANIFEST = '<仓库>/plugin/dsh-protorig-panel/firmware-manifest.dev.json'
+  # 方式二：插件配置 flash.manifestPath（运行时现读，不用重启宿主）
+  ```
+  优先级：`PROTORIG_MANIFEST` → 配置 `flash.manifestPath` → 包内 `firmware-manifest.json`。
+  清单里的 `file` 相对**清单文件所在目录**解析；
 - 只烧清单内 sha256 匹配的 bin；清单外的本地构建必须显式给 `board`，插件拿它核对设备；
 - **烧前备份**：把清单里"这块板 + 正在跑的版本（找不到就用同板型最新）"的 bin 复制到
   `<DATA_DIR>/firmware-backup/<时间>-<板型>-<版本>/app-image.bin`，并写 `backup.json`
   （板型/运行版本/构建时间/admin_id/sha256）。这是**已知良好镜像**备份，不是 flash dump；
+  **本地 bin 默认 `backup=auto`**：清单里没有这块板的镜像时"警告 + 跳过"，不再让默认值
+  把烧录挡死（v16-only 清单 + v17 板就是这个场景）；显式 `backup:true` 仍然严格（没有镜像就拒绝）；
 - **烧后校验**：同一个 ROM 会话里，BLFlashCommand 会打印主机侧/设备侧 SHA 并比对
   （`Verification succeeded`），插件再核对一次并归因到 `verify`；不一致时脚本 exit 2 → `verify-failed`；
 - **失败回滚**：只在"确实写了、且写后校验失败"时自动把备份镜像按普通烧录写回
-  （`no-rom-port` 这类一个字节都没写的失败不回滚）；手动回滚走 `action=rollback`。
+  （`no-rom-port` 这类一个字节都没写的失败不回滚）；手动回滚走 `action=rollback`；
+- **构建并烧录**（0.4.25，P1-1）：`action=build {board?}` 先跑固件工程的构建脚本
+  （Windows `firmware/lvgl_test/build.ps1`、macOS `build-mac.sh`），再把
+  `build/build_out/protorig_m2_bl616.bin` 按"清单外本地构建"烧进去，一次调用完成 build + flash，
+  返回 `size / sha256 / buildLogTail`。构建时 **`TEMP`/`TMP` 指到插件数据目录**
+  （给宿主的 `%TEMP%` 可能不可写，2026-12-04 就是这样报 `Permission denied` 的）；
+- **烧后启动核对**（0.4.25，P1-2）：`action=wait-boot {waitSec?}` 轮询应用口（插件在 `flashHold`
+  下自己会重连），读 `adminid` 的 `fw=`/`build=` 和烧入项比对，返回
+  `bootVerified / observedFw / observedBuild / expectedFw`。面板没连上时用直连探测兜底。
 
 > **为什么备份不是 flash dump**（2026-12-03 实测）：BLFlashCommand 一次调用 = 一个 ROM 会话，
 > 会话结束后 ROM 不再接受握手（连续两次调用，第二次必然 `Handshake failed`，等 15 s 也不行）。
@@ -456,11 +512,10 @@ USB 不在（`link.state.connected === false` 持续 >2.5 s）→ 用 `@stoproce
 
 - 设置页「高级 · 烧录」：当前板型 + 清单版本下拉 + 按清单烧录 / 回滚；本地 bin 仍保留（专家模式）；
 - agent 工具 `protorig_flash`：
-  `action=list`（列清单与板型，不需要 confirm）/ `install {version?}` / `rollback` / `flash {bin, board?}`，
-  写 flash 的动作必须 `confirm: true`；不传 `romPort` 时自动判断应用口/下载口（应用口带 `MI_00`，下载口不带）。
-  失败不再一律 `stage=error` + "没进下载模式 / 端口错"的通用猜测：`failureKind` 区分
-  `tool-crash`（烧录工具/脚本自己崩了）、`no-rom-port`（等不到 ROM 下载口）、
-  `verify-failed`（写进去了但校验失败）；`stage` 保留失败时的阶段，`logTail` 是最后几行原始输出。
+  `action=list`（列清单与板型，不需要 confirm）/ `install {version?}` / `build {board?}` /
+  `flash {bin, board?, romPort?}` / `wait-boot {waitSec?}` / `enter-download` / `rollback`。
+  写 flash 的动作必须 `confirm: true`（`wait-boot`、`list` 不需要）。`stage` 保留失败时的阶段，
+  `logTail` 是最后几行原始输出（进下载模式的 transcript 也在里面）。
 
 ### Agent 工具
 
@@ -469,8 +524,8 @@ USB 不在（`link.state.connected === false` 持续 >2.5 s）→ 用 `@stoproce
 | `protorig_state` | 只读：连接/模式/电池/亮度/设备编号，agent 自检；断开时 battery/bright/fps 留空、`stale=true`，device 标 `(上次)` |
 | `protorig_face` | 表盘 `status`/`switch`/`install`/`pcmode` |
 | `protorig_panel` | 默认表盘下半区 `status`/`install`/`clear`（480×232 I8，写 media 分区；install 需 `confirm:true`） |
-| `protorig_conn` | 让出/收回串口与 BLE：`status`/`pause`（默认 120 s，到期自动恢复）/`resume`。**跑 CLI、`ble-e2e`、串口助手或自定义脚本前先 pause**，否则口被插件占用或刚让开又被抢回；返回 `bleActive`（BLE 扫描/启动也算通道可用）。`pause` 默认 `debug:true`：让出前先 `pcmode 0` + `pds 0`（见下节），`resume`/到期自动 `pds 1`；只想让口不动设备状态传 `debug:false` |
-| `protorig_flash` | 选型烧录：`list` / `install` / `rollback` / `flash {bin, board}`；写 flash 必须 `confirm:true`，烧完人工断电；烧前备份 + 烧后回读 + 写后校验失败自动回滚；spawn 失败只报错不崩宿主；失败带 `failureKind` + 原始 `logTail` |
+| `protorig_conn` | 让出/收回串口与 BLE：`status`/`pause`（默认 120 s，到期自动恢复）/`resume`。**跑 CLI、`ble-e2e`、串口助手或自定义脚本前先 pause**（烧录不用：烧录服务自己会暂停面板），否则口被插件占用或刚让开又被抢回；返回 `bleActive`（BLE 扫描/启动也算通道可用）。`pause` 默认 `debug:true`：让出前先 `pcmode 0` + `pds 0`（见下节），`resume`/到期自动 `pds 1`；只想让口不动设备状态传 `debug:false` |
+| `protorig_flash` | 选型烧录：`list` / `install` / `build` / `flash {bin, board?, romPort?}` / `wait-boot` / `enter-download` / `rollback`；写 flash 必须 `confirm:true`（`list` / `wait-boot` 不用），烧完人工拨 SW2；进下载模式由插件 probe + 重试 + 认口（**不需要先 `protorig_conn pause`**）；烧前备份（本地 bin 无镜像时自动降级为警告 + 跳过）+ 设备侧 SHA 校验 + 写后校验失败自动回滚；失败带 `failureKind` + 原始 `logTail` |
 | `protorig_notify` | USB 限时通知卡（1–30 s，可选震动，按圆形安全区排版；标题≤24/正文≤100）；BLE 只震动；审批/问答在屏时返回忙 |
 | `protorig_vibrate` | 震动 `ms`（20–2000）×`times`（1–5） |
 | `protorig_screenshot` | 同一 renderer 重渲当前画面为 480×480 PNG，返回本机路径；需电脑模式 |

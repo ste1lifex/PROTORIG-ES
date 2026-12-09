@@ -78,7 +78,32 @@ const flashExternals = [
 ];
 for (const line of flashExternals) warnings.push(`烧录（开发功能）: ${line}`);
 
-/* 5) 报告 */
+/* 5) 公开发布口径（2026-12-04）：包内默认清单只带 1.6 线固件。
+ *
+ * V1.7 还没公开发布：v17 的 bin 与开发清单（firmware-manifest.dev.json）只留在
+ * V1.7 工作区，靠 PROTORIG_MANIFEST / flash.manifestPath 指过去。这一条是**发布闸门**：
+ * 谁把 v17 写进公开清单，npm 发布前必须在这里失败。 */
+try {
+  const manifest = JSON.parse(fs.readFileSync(path.join(root, 'firmware-manifest.json'), 'utf8'));
+  const boards = [...new Set((manifest.items ?? []).map((item) => item.board))];
+  const nonPublic = boards.filter((board) => board !== 'v16');
+  if (nonPublic.length) {
+    errors.push(`公开清单 firmware-manifest.json 出现了非 1.6 板型（${nonPublic.join(', ')}）：v17 只留在 firmware-manifest.dev.json`);
+  }
+  for (const item of manifest.items ?? []) {
+    if (!fs.existsSync(path.join(root, item.file))) errors.push(`公开清单引用的 bin 不存在：${item.file}`);
+  }
+  const files = pkg.files ?? [];
+  if (files.includes('firmware')) {
+    errors.push('package.json files 不能整目录带 firmware/（会把 v17 bin 也打进公开包）；用 firmware/protorig_v16_*.bin');
+  }
+  if (files.includes('firmware-manifest.dev.json')) errors.push('firmware-manifest.dev.json 不能进公开包（开发期清单）');
+  ok.push(`公开清单板型：${boards.join(', ') || '空'}；只带 1.6 线${files.includes('firmware/protorig_v16_*.bin') ? '（files 已按 v16 过滤）' : ''}`);
+} catch (error) {
+  errors.push(`公开清单读不了：${error.message}`);
+}
+
+/* 6) 报告 */
 console.log('== 发行版依赖自检 ==\n');
 for (const line of ok) console.log(`  OK   ${line}`);
 for (const line of warnings) console.log(`  WARN ${line}`);

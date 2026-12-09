@@ -130,8 +130,17 @@ export const Config = z.object({
     /** 本地 bin 的板型（2026-12-03）：'v16' | 'v17' | ''；清单外的 bin 必须给，
      *  插件拿它核对设备自报板型（见 firmware-service.installLocalBin）。 */
     board: z.string().default('').volatile(),
-    /** 烧前备份 app+media（默认开；关掉就没有回滚）。 */
+    /** 烧前备份已知良好镜像（默认开；关掉就没有回滚）。
+     *  本地 bin 在没有清单镜像时会自动降级为"警告 + 跳过"，见 installLocalBin。 */
     backup: z.boolean().default(true).volatile(),
+    /**
+     * 固件清单覆盖（2026-12-04，P0-2）：空 = 用包内 `firmware-manifest.json`（只带 1.6 线）。
+     * V1.7 工作区填 `path/to/plugin/dsh-protorig-panel/firmware-manifest.dev.json`
+     * 就能看到 v17（也可用环境变量 PROTORIG_MANIFEST，优先级更高）。
+     */
+    manifestPath: z.string().default('').volatile(),
+    /** 固件工程目录（build 动作用；空 = 环境变量 PROTORIG_FIRMWARE_DIR → 仓库 firmware/lvgl_test）。 */
+    firmwareDir: z.string().default('').volatile(),
   }).default({}),
 
   /** 打印手表原始行、链接调试信息。 */
@@ -241,6 +250,8 @@ export function normalizeConfig(raw) {
       baud: pick(flash.baud, BAUDS, 2000000),
       board: /^v1[67]$/.test(text(flash.board).trim()) ? text(flash.board).trim() : '',
       backup: value(flash.backup) === undefined ? true : value(flash.backup) === true,
+      manifestPath: text(flash.manifestPath).trim(),
+      firmwareDir: text(flash.firmwareDir).trim(),
     },
     showBalance: value(config.showBalance) === true,
     debug: value(config.debug) === true,
@@ -262,5 +273,5 @@ export const CONFIG_DEFAULTS = Object.freeze({
   questions: { enabled: true, watchTimeoutMs: 30000 },
   ble: { enabled: true, brightness: 201, alwaysOn: true, screenOffSec: 0 },
   balance: { enabled: true, intervalSec: 60 },
-  flash: { bin: '', baud: 2000000, board: '', backup: true },
+  flash: { bin: '', baud: 2000000, board: '', backup: true, manifestPath: '', firmwareDir: '' },
 });

@@ -1096,6 +1096,15 @@ test('烧录：成功路径 → 保持 flashHold 等断电；失败路径 → �
      * （含 macOS 开发机）都通过注入 platform 来验证 Windows 分支，
      * 不依赖真的跑在 Windows 上。 */
     platform: 'win32',
+    /* 2026-12-04：进下载模式由插件自己做（probe → reboot 重试 → 认 ROM 口），
+     * 单测注入替身，不碰真串口。 */
+    enterDownloadFn: async ({ appPort }) => ({
+      ok: true,
+      romPort: 'COM7',
+      reason: 'vid-349b-no-mi00',
+      attempts: 1,
+      transcript: [`probe(1): ${appPort} adminid=B2083D`],
+    }),
     spawnFn: makeFakeChildren(["[1/3] 'reboot uart' -> COM8", 'romport: COM7', '[2/3] Flashing to COM7', 'FLASH OK', ' POWER-CYCLE THE BOARD NOW!'], 0),
   });
   const okJob = await okService.start(bin);
@@ -1112,6 +1121,9 @@ test('烧录：成功路径 → 保持 flashHold 等断电；失败路径 → �
   const failService = new FlashService({
     panel: failPanel, logger, scriptPath: bin,
     platform: 'win32',
+    enterDownloadFn: async () => ({
+      ok: true, romPort: 'COM7', reason: 'vid-349b-no-mi00', attempts: 1, transcript: [],
+    }),
     spawnFn: makeFakeChildren(['No new port appeared in 25 s.'], 1),
   });
   const failJob = await failService.start(bin);

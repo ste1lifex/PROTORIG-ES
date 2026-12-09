@@ -1,7 +1,7 @@
 {
   "schema": 1,
-  "updated": "2026-12-03",
-  "note": "公开仓只带 1.6 线固件（1.7 尚未公开发布，V1.7 固件不进本仓）。条目改动必须同步 sha256/size —— 插件只烧与清单一致的 bin。",
+  "updated": "2026-12-04",
+  "note": "公开 npm 包的默认清单：只带 1.6 线固件（V1.7 尚未公开发布，v17 不进公开包）。V1.7 工作区用 firmware-manifest.dev.json（PROTORIG_MANIFEST 或 flash.manifestPath 指过去）才能看到 v17。",
   "items": [
     {
       "board": "v16",

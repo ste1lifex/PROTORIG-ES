@@ -15,12 +15,12 @@ import {
   buildFlashArgs,
   checkRosetta,
   errorOfFlashLine,
-  pickRomPort,
   resolveFlashPaths,
   stageBin,
   stageOfFlashLine,
   stripLogPrefix,
 } from '../src/flash-mac.mjs';
+import { findRomPort } from '../src/download-mode.mjs';
 import { flashBackend, flashSupported } from '../src/platform.mjs';
 
 const silent = { info() {}, warn() {}, error() {}, debug() {} };
@@ -123,14 +123,21 @@ test('日志前缀剥离 + 阶段/错误解析（用真机日志格式）', () =
   assert.equal(errorOfFlashLine('2026-11-08 13:32:40,566 - INFO - [13:32:40.566] - Start programming'), null);
 });
 
-test('pickRomPort：优先新出现的口，其次"应用口消失后剩下的唯一手表口"', () => {
+test('ROM 口判据（macOS）：应用口消失 + 剩下的唯一手表口；路径不变要"先消失过"', () => {
   const app = '/dev/cu.usbmodemAPP';
-  assert.equal(pickRomPort({ before: [app], after: [app, '/dev/cu.usbmodemROM'] }), '/dev/cu.usbmodemROM');
-  assert.equal(pickRomPort({ before: [app], after: ['/dev/cu.usbmodemROM'], appPort: app }), '/dev/cu.usbmodemROM');
-  assert.equal(pickRomPort({ before: [app], after: [app] }), '', '还是原来的口，不能当 ROM 口');
-  /* 新出现多个口时取第一个（与 Windows flash.ps1 的 $new[0] 行为一致）；
-   * 真正的判定仍由 BLFlashCommand 的握手结果兜底 */
-  assert.equal(pickRomPort({ before: [app], after: ['/a', '/b'], appPort: app }), '/a');
+  /* macOS 上没有 pnpId 可用，VID/PID 与应用口完全一样 —— 只能靠"应用口消失"这条 */
+  assert.equal(findRomPort({
+    ports: [{ path: '/dev/cu.usbmodemROM' }], appPort: app, platform: 'darwin',
+  }).port, '/dev/cu.usbmodemROM');
+  assert.equal(findRomPort({
+    ports: [{ path: app }], appPort: app, platform: 'darwin',
+  }).port, '', '还是原来的口，不能当 ROM 口');
+  assert.equal(findRomPort({
+    ports: [{ path: app }], appPort: app, platform: 'darwin', seenGone: true,
+  }).port, app, '重新枚举后路径可能不变：先消失过、又回来就是 ROM 口');
+  assert.equal(findRomPort({
+    ports: [{ path: '/a' }, { path: '/b' }], appPort: app, platform: 'darwin',
+  }).port, '', '出现多个手表口时不能猜');
 });
 
 test('stageBin：暂存到 build_out + 旧文件备份到 _prev + sha 校验', () => {
@@ -274,6 +281,9 @@ test('烧录成功：reboot uart → 等 ROM 口 → BLFlashCommand → 保持 f
       panel, logger: silent, platform: 'darwin', paths: makePaths(fx),
       listPortsFn,
       sendRebootFn: async (portPath) => { rebooted = portPath; },
+      /* 进下载模式与 Windows 共用 download-mode.mjs：探活/轮询参数在测试里收紧 */
+      probeShellFn: async () => ({ ok: true, adminId: 'B2083D', fw: '1.7.2' }),
+      downloadOptions: { romWaitMs: 3000, pollMs: 10, settleMs: 0, rebootGapMs: 10, probeTimeoutMs: 50 },
       rosettaCheckFn: async () => true,
       spawnFn,
     });
@@ -319,6 +329,8 @@ test('烧录失败：BLFlashCommand 打不开口 → 恢复面板链路、错误
       panel, logger: silent, platform: 'darwin', paths: makePaths(fx),
       listPortsFn,
       sendRebootFn: async () => {},
+      probeShellFn: async () => ({ ok: true, adminId: 'B2083D', fw: '1.7.2' }),
+      downloadOptions: { romWaitMs: 3000, pollMs: 10, settleMs: 0, rebootGapMs: 10, probeTimeoutMs: 50 },
       rosettaCheckFn: async () => true,
       spawnFn,
     });

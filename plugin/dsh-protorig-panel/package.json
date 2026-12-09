@@ -1,6 +1,6 @@
 {
   "name": "dsh-protorig-panel",
-  "version": "0.4.24",
+  "version": "0.4.25",
   "description": "PROTORIG ES 手表电脑模式插件：USB 像素副屏 + 脏块渲染 + 审批/问答 + 跨平台设备身份（admin_id）；烧录（Windows/macOS）",
   "type": "module",
   "license": "MIT",
@@ -74,7 +74,7 @@
     "systeminformation": "^5.33.19"
   },
   "files": [
-    "firmware",
+    "firmware/protorig_v16_*.bin",
     "firmware-manifest.json",
     "assets",
     "design",
